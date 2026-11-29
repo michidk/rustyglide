@@ -4,7 +4,7 @@
 use crate::Command;
 use std::io::{self, Read, Write};
 
-const MAGIC: &[u8; 8] = b"RGCAP001";
+const MAGIC: &[u8; 8] = b"RGCAP002";
 const MAX_CHUNK: u64 = 64 << 20;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -66,7 +66,7 @@ mod tests {
     use super::*;
     #[test]
     fn truncated_chunks_and_unknown_versions_are_rejected() {
-        assert!(Replay::new(&b"RGCAP002"[..]).is_err());
+        assert!(Replay::new(&b"RGCAP001"[..]).is_err());
         let mut bytes = Vec::new();
         Recorder::new(&mut bytes).unwrap().record((32, 24), &[Command::Swap { interval: 1 }]).unwrap();
         let mut replay = Replay::new(bytes.as_slice()).unwrap();

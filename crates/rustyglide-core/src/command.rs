@@ -33,6 +33,10 @@ pub struct ShaderState {
     pub screen: [f32; 4],
     /// The 64-entry fog table, four entries per word.
     pub fog_table: [u32; 16],
+    /// Signed hardware fog deltas, two i16 values per word. Used only
+    /// with EXPLICIT_FOG_DELTA; slopes are independent of adjacent entries.
+    #[serde(default)]
+    pub fog_delta: [u32; 32],
     /// Per TMU: level mask, first absolute LOD, last LOD, mip mode and blend.
     pub mipmap: [u32; 4],
     /// RGB and alpha source/destination factors, for hardware pixel blending.
@@ -45,6 +49,8 @@ pub mod flag {
     pub const TMU1: u32 = 1 << 1;
     pub const CHROMA: u32 = 1 << 2;
     pub const ALPHA_CONTROLS_ITRGB: u32 = 1 << 3;
+    /// Use programmed signed fog slopes and the hardware integer equation.
+    pub const EXPLICIT_FOG_DELTA: u32 = 1 << 4;
     /// LFB write through the pixel pipeline (fog, alpha test, chroma key).
     pub const LFB_PIPELINE: u32 = 1 << 5;
     /// LFB write carries its own depth.

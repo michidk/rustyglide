@@ -915,6 +915,7 @@ impl Context {
             detail1: detail(1),
             screen: [self.width as f32, self.height as f32, 0.0, 0.0],
             fog_table,
+            fog_delta: [0; 32],
             blend: [
                 self.blend.rgb_src as u32,
                 self.blend.rgb_dst as u32,

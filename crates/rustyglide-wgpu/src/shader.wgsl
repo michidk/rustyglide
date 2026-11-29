@@ -15,6 +15,7 @@ struct State {
     detail1: vec4<f32>,
     screen: vec4<f32>,
     fog_table: array<vec4<u32>, 4>,
+    fog_delta: array<vec4<u32>, 8>,
     mipmap: vec4<u32>,
     blend: vec4<u32>,
 }
@@ -23,6 +24,7 @@ const FLAG_TMU0: u32 = 1u;
 const FLAG_TMU1: u32 = 2u;
 const FLAG_CHROMA: u32 = 4u;
 const FLAG_ALPHA_CONTROLS_ITRGB: u32 = 8u;
+const FLAG_EXPLICIT_FOG_DELTA: u32 = 16u;
 const FLAG_LFB_PIPELINE: u32 = 32u;
 const FLAG_LFB_DEPTH: u32 = 64u;
 
@@ -281,8 +283,15 @@ fn apply_fog(color: vec3<f32>, iter_alpha: f32, ooz: f32, oow: f32) -> vec3<f32>
         let index = w >> 10u;
         let frac = f32((w >> 2u) & 255u);
         let here = fog_entry(index);
-        let next = fog_entry(min(index + 1u, 63u));
-        blend = here + (next - here) * frac / 256.0;
+        if (st.flags.x & FLAG_EXPLICIT_FOG_DELTA) != 0u {
+            let word = st.fog_delta[index / 8u][(index / 2u) % 4u];
+            let packed = (word >> ((index % 2u) * 16u)) & 65535u;
+            let delta = i32(packed << 16u) >> 16;
+            blend = here + f32((delta * i32(frac)) >> 10);
+        } else {
+            let next = fog_entry(min(index + 1u, 63u));
+            blend = here + (next - here) * frac / 256.0;
+        }
     } else {
         blend = clamp(ooz, 0.0, 65535.0) / 256.0;
     }
@@ -290,6 +299,18 @@ fn apply_fog(color: vec3<f32>, iter_alpha: f32, ooz: f32, oow: f32) -> vec3<f32>
     let mult = (mode & 256u) != 0u;
     if !mult {
         f = f - color;
+    }
+    if (st.flags.x & FLAG_EXPLICIT_FOG_DELTA) != 0u {
+        // Hardware uses signed integer products and (blend + 1) / 256.
+        if base == 1u { blend = round(blend); }
+        if base == 3u { blend = floor(blend); }
+        let rgb = round(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
+        let fog_rgb = round(st.fog_color.rgb * 255.0);
+        var term = select(fog_rgb, vec3<f32>(0.0), (mode & 512u) != 0u);
+        if !mult { term = term - rgb; }
+        term = floor(term * ((blend + 1.0) / 256.0));
+        return clamp(select(rgb + term, term, mult) / 255.0,
+            vec3<f32>(0.0), vec3<f32>(1.0));
     }
     f = f * (blend / 255.0);
     return clamp(select(color + f, f, mult), vec3<f32>(0.0), vec3<f32>(1.0));

@@ -20,7 +20,7 @@ pub use wgpu;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Uniform offsets must be multiples of the device's alignment (256 everywhere).
-const STATE_STRIDE: u64 = 256;
+const STATE_STRIDE: u64 = STATE_SIZE.div_ceil(256) * 256;
 const STATE_SIZE: u64 = std::mem::size_of::<ShaderState>() as u64;
 const _: () = assert!(STATE_SIZE <= STATE_STRIDE);
 
@@ -1303,5 +1303,58 @@ mod gamma_tests {
         gpu.queue.submit([encoder.finish()]);
         assert_eq!(r.read_texture(&output, wgpu::TextureAspect::All), [191, 37, 145, 255]);
         assert_eq!(r.read_color(Buffer::Front), [64, 128, 192, 255], "DAC must not alter LFB reads");
+    }
+}
+
+#[cfg(test)]
+mod fog_tests {
+    use super::*;
+    use rustyglide_core::combine::Combine;
+    use rustyglide_core::types::{CombineFactor, CombineFunction, CombineLocal, CombineOther};
+
+    #[test]
+    fn programmed_fog_slopes_are_independent_and_signed() {
+        let gpu = Gpu::headless().unwrap();
+        let mut renderer = Renderer::new(&gpu, None, (8, 8), 1).unwrap();
+        for (mode, delta, expected) in [(2, 128i16, 93u8), (2, -128, 97), (2, 0, 95), (3, 0, 95), (1, 0, 63)] {
+            let mut state = zeroed_state((8, 8));
+            let local = Combine::new(
+                CombineFunction::Local,
+                CombineFactor::Zero,
+                CombineLocal::Iterated,
+                CombineOther::Iterated,
+                false,
+            )
+            .pack();
+            state.combine = [local, local, 0, 0];
+            state.flags[0] = flag::EXPLICIT_FOG_DELTA;
+            state.flags[3] = mode; // No depth.
+            state.fog_table = [0x40404040; 16];
+            state.fog_delta = [u32::from(delta as u16) * 0x10001; 32];
+            renderer.execute(vec![Command::Draw(DrawBatch {
+                buffer: Buffer::Back,
+                pipeline: PipelineKey {
+                    blend: None,
+                    depth_compare: None,
+                    depth_write: false,
+                    write_rgb: true,
+                    write_alpha: true,
+                },
+                state,
+                textures: [None, None],
+                scissor: Rect { x: 0, y: 0, width: 8, height: 8 },
+                vertices: [[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]]
+                    .map(|pos| DrawVertex {
+                        pos,
+                        color: [128.0; 4],
+                        ooz: 64.75 * 256.0,
+                        oow: f32::from_bits(0x3f3c0000),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            })]);
+            let pixels = renderer.read_color(Buffer::Back);
+            assert_eq!(&pixels[(8 + 1) * 4..][..3], &[expected; 3], "delta {delta}");
+        }
     }
 }
