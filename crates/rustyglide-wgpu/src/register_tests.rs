@@ -323,7 +323,7 @@ fn destination_reconstruction_preserves_dithered_rgb565_when_blending() {
             ])
             .unwrap();
             let (_, pixels) = r.try_read_scaled_color(Buffer::Back).unwrap();
-            assert!(pixels.chunks_exact(4).any(|p| p != [132, 130, 132, 255]));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| *p != [132, 130, 132, 255]));
             r.try_execute(vec![
                 colored(initial, [132.0, 130.0, 132.0, 255.0], 0.0, key),
                 colored(blend, [0.0; 4], 0.0, key),
@@ -331,7 +331,7 @@ fn destination_reconstruction_preserves_dithered_rgb565_when_blending() {
             .unwrap();
             let (_, pixels) = r.try_read_scaled_color(Buffer::Back).unwrap();
             assert!(
-                pixels.chunks_exact(4).all(|p| p == [132, 130, 132, 255]),
+                pixels.as_chunks::<4>().0.iter().all(|p| *p == [132, 130, 132, 255]),
                 "destination RGB565 changed at scale {scale}, dither mode {mode}"
             );
         }
