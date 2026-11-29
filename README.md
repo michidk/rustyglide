@@ -1,7 +1,26 @@
-# rustyglide
+<h1 align="center">rustyglide</h1>
 
-rustyglide implements the 3dfx Glide API in Rust on [wgpu](https://wgpu.rs):
-Vulkan, Metal, DirectX 12 or OpenGL, chosen at runtime. It aims to match
+<p align="center">
+  The 3dfx Glide API in Rust, rendered with wgpu on Vulkan, Metal, DirectX 12 or OpenGL.
+</p>
+
+<p align="center">
+  <a href="#use">Use the library</a> ·
+  <a href="#development">Development</a> ·
+  <a href="docs/design.md">Design</a>
+</p>
+
+<p align="center">
+  <a href="#licence"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT or Apache-2.0 license"></a>
+</p>
+
+<p align="center">
+  <a href="docs/images/redguard-temple.png"><img src="docs/images/redguard-temple.png" width="640" alt="Redguard temple rendered by rustyglide in Maiko, showing Cyrus, the altar, textured stonework and the game HUD"></a><br>
+  <sub><em>The Elder Scrolls Adventures: Redguard</em> in <a href="https://github.com/michidk/maiko">Maiko</a>, rendered by rustyglide 0.2.1 on Mesa lavapipe. Game imagery © Bethesda Softworks.</sub>
+</p>
+
+rustyglide implements the 3dfx Glide API in Rust on [wgpu](https://wgpu.rs),
+choosing the graphics backend at runtime. It aims to match
 [OpenGLide-ng](https://github.com/eugenenuke/openglide-ng) feature for
 feature and to be reusable by any game that used a Voodoo card.
 
@@ -14,22 +33,8 @@ feature and to be reusable by any game that used a Voodoo card.
   `libglide3x.so` with the 94 Glide 3.x exports, both with the decorated
   32-bit Windows names.
 
-<p align="center"><a href="#use">Use the library</a> · <a href="#development">Development</a> · <a href="docs/design.md">Design</a></p>
-
-<p align="center"><a href="#licence"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT or Apache-2.0 license"></a></p>
-
-## Redguard
-
-*The Elder Scrolls Adventures: Redguard*, rendered by rustyglide 0.2.1
-inside [Maiko](https://github.com/michidk/maiko). This temple scene was
-captured on Linux with Mesa lavapipe, a software Vulkan driver.
-
-<p align="center">
-  <a href="docs/images/redguard-temple.png"><img src="docs/images/redguard-temple.png" width="640" alt="Redguard temple rendered by rustyglide in Maiko, showing Cyrus, the altar, textured stonework and the game HUD"></a>
-</p>
-
-Game imagery © Bethesda Softworks. The screenshot is shown to illustrate
-renderer output; game content is not covered by this repository's license.
+The screenshot is shown to illustrate renderer output; game content is not
+covered by this repository's license.
 
 ## Scenes
 
