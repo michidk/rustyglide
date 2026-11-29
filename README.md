@@ -18,6 +18,19 @@ feature and to be reusable by any game that used a Voodoo card.
 
 <p align="center"><a href="#licence"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT or Apache-2.0 license"></a></p>
 
+## Redguard
+
+*The Elder Scrolls Adventures: Redguard*, rendered by rustyglide 0.2.1
+inside [Maiko](https://github.com/michidk/maiko). This temple scene was
+captured on Linux with Mesa lavapipe, a software Vulkan driver.
+
+<p align="center">
+  <a href="docs/images/redguard-temple.png"><img src="docs/images/redguard-temple.png" width="640" alt="Redguard temple rendered by rustyglide in Maiko, showing Cyrus, the altar, textured stonework and the game HUD"></a>
+</p>
+
+Game imagery © Bethesda Softworks. The screenshot is shown to illustrate
+renderer output; game content is not covered by this repository's license.
+
 ## Scenes
 
 Rendered headless by the test suite on lavapipe; each is a golden image CI
