@@ -4,6 +4,7 @@
 //! buffers. Drawing calls become [`Command`]s that a renderer executes; the
 //! core never touches a GPU, window or operating system type.
 
+pub mod capture;
 pub mod combine;
 pub mod command;
 pub mod fog;
@@ -16,6 +17,8 @@ pub mod vertex;
 
 mod clip;
 mod snapshot;
+/// Bytes used by the core inside a Glide opaque state blob.
+pub const STATE_BYTES: usize = snapshot::SIZE;
 mod texcache;
 
 use combine::{Combine, TexCombine};
@@ -39,11 +42,21 @@ pub struct Config {
     pub force_filter: Option<FilterMode>,
     /// Ignore mipmapping requests.
     pub disable_mipmaps: bool,
+    /// Integer pixel arithmetic, blend-before-RGB565 quantization and dithering.
+    /// This uses a destination copy per triangle and trades speed for fidelity.
+    pub hardware_pixels: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tmus: 1, tmu_memory: 4 << 20, fb_memory_mb: 4, force_filter: None, disable_mipmaps: false }
+        Self {
+            tmus: 1,
+            tmu_memory: 4 << 20,
+            fb_memory_mb: 4,
+            force_filter: None,
+            disable_mipmaps: false,
+            hardware_pixels: false,
+        }
     }
 }
 
@@ -161,6 +174,7 @@ pub struct Context {
     fog_color: u32,
     fog_table: FogTable,
     gamma: f32,
+    gamma_table: [[f32; 4]; 256],
     stw_hint: u32,
     tmus: Vec<TmuState>,
     lfb_format: WriteFormat,
@@ -224,6 +238,7 @@ impl Context {
             fog_color: 0,
             fog_table: [0; types::FOG_TABLE_SIZE],
             gamma: 1.0,
+            gamma_table: std::array::from_fn(|i| [i as f32 / 255.0, i as f32 / 255.0, i as f32 / 255.0, 1.0]),
             stw_hint: 0,
             tmus,
             lfb_format: WriteFormat {
@@ -443,7 +458,7 @@ impl Context {
     }
 
     pub fn dither_mode(&mut self, mode: DitherMode) {
-        // Rendering keeps 8 bits per channel; the mode is state only.
+        self.dirty();
         self.dither = mode;
     }
 
@@ -474,7 +489,40 @@ impl Context {
     pub fn gamma_correction(&mut self, gamma: f32) {
         if gamma.is_finite() && gamma > 0.0 {
             self.gamma = gamma;
+            self.gamma_correction_rgb(gamma, gamma, gamma);
         }
+    }
+
+    /// Independent RGB transfer functions, applied only during presentation.
+    pub fn gamma_correction_rgb(&mut self, red: f32, green: f32, blue: f32) {
+        let exponents = [red, green, blue];
+        if !exponents.iter().all(|g| g.is_finite() && *g > 0.0) {
+            return;
+        }
+        self.gamma_table = std::array::from_fn(|i| {
+            let x = i as f32 / 255.0;
+            [x.powf(red.recip()), x.powf(green.recip()), x.powf(blue.recip()), 1.0]
+        });
+    }
+
+    /// Load arbitrary byte-valued ramps. Short ramps are interpolated across
+    /// the DAC's 256 entries. Empty or unequal channels leave the DAC alone.
+    pub fn load_gamma_table(&mut self, red: &[u32], green: &[u32], blue: &[u32]) {
+        if red.is_empty() || red.len() != green.len() || red.len() != blue.len() {
+            return;
+        }
+        self.gamma_table = std::array::from_fn(|i| {
+            let x = i as f32 * (red.len() - 1) as f32 / 255.0;
+            let lo = x.floor() as usize;
+            let hi = (lo + 1).min(red.len() - 1);
+            let f = x.fract();
+            let channel = |r: &[u32]| (r[lo].min(255) as f32 * (1.0 - f) + r[hi].min(255) as f32 * f) / 255.0;
+            [channel(red), channel(green), channel(blue), 1.0]
+        });
+    }
+
+    pub fn gamma_table(&self) -> &[[f32; 4]; 256] {
+        &self.gamma_table
     }
 
     pub fn render_buffer(&mut self, buffer: Buffer) {
@@ -483,6 +531,16 @@ impl Context {
     }
 
     // ---- Textures ---------------------------------------------------------
+
+    /// Glide's texture coordinate ranges at the largest supported LOD.
+    pub fn texture_coordinate_scales(&self) -> [[f32; 2]; 2] {
+        std::array::from_fn(|i| {
+            self.tmus.get(i).and_then(|t| t.source).map_or([256.0; 2], |s| {
+                let (w, h) = texture::level_dims(Lod::L256, s.info.aspect);
+                [w as f32, h as f32]
+            })
+        })
+    }
 
     pub fn tex_min_address(&self, _tmu: Tmu) -> u32 {
         0
@@ -641,6 +699,7 @@ impl Context {
             depth: depth as f32 / 65535.0,
             write_rgb: self.write_rgb,
             write_alpha: self.write_alpha,
+            pixel_mode: if self.config.hardware_pixels { 128 | (self.dither as u32) << 8 } else { 0 },
             write_depth: self.depth_mask,
         });
     }
@@ -793,7 +852,7 @@ impl Context {
     }
 
     fn pipeline_key(&self) -> PipelineKey {
-        let blend = (self.blend != DEFAULT_BLEND).then_some(self.blend);
+        let blend = (!self.config.hardware_pixels && self.blend != DEFAULT_BLEND).then_some(self.blend);
         let depth_on = self.depth_mode != DepthBufferMode::Disable;
         PipelineKey {
             blend,
@@ -809,7 +868,7 @@ impl Context {
     }
 
     fn shader_state(&self, textures: &[Option<TextureBinding>; 2]) -> ShaderState {
-        let mut flags = 0;
+        let mut flags = if self.config.hardware_pixels { 128 | (self.dither as u32) << 8 } else { 0 };
         if textures[0].is_some() {
             flags |= flag::TMU0;
         }
@@ -856,6 +915,27 @@ impl Context {
             detail1: detail(1),
             screen: [self.width as f32, self.height as f32, 0.0, 0.0],
             fog_table,
+            blend: [
+                self.blend.rgb_src as u32,
+                self.blend.rgb_dst as u32,
+                self.blend.alpha_src as u32,
+                self.blend.alpha_dst as u32,
+            ],
+            mipmap: std::array::from_fn(|i| {
+                self.tmus
+                    .get(i)
+                    .and_then(|t| {
+                        t.source.map(|s| {
+                            let mode = if self.config.disable_mipmaps { MipMapMode::Disable } else { t.mipmap };
+                            s.even_odd & 3
+                                | (s.info.large_lod as u32) << 4
+                                | (s.info.small_lod as u32) << 8
+                                | (mode as u32) << 12
+                                | ((t.lod_blend && mode != MipMapMode::Disable) as u32) << 16
+                        })
+                    })
+                    .unwrap_or(0)
+            }),
         }
     }
 
@@ -876,7 +956,7 @@ impl Context {
         let sampler = SamplerKey {
             min: force.unwrap_or(t.min_filter),
             mag: force.unwrap_or(t.mag_filter),
-            mipmap,
+            mipmap: if source.even_odd & 3 != 3 { MipMapMode::Nearest } else { mipmap },
             lod_blend: t.lod_blend && mipmap != MipMapMode::Disable,
             clamp_s: t.clamp_s,
             clamp_t: t.clamp_t,
@@ -1044,6 +1124,15 @@ impl Context {
         } else {
             Rect { x: 0, y: 0, width: self.width, height: self.height }
         };
+        // Raw LFB writes bypass the pixel pipeline, but the physical color
+        // buffer still stores RGB565 in hardware mode.
+        if self.config.hardware_pixels && pipeline.is_none() {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel[0] = (pixel[0] & 0xf8) | (pixel[0] >> 5);
+                pixel[1] = (pixel[1] & 0xfc) | (pixel[1] >> 6);
+                pixel[2] = (pixel[2] & 0xf8) | (pixel[2] >> 5);
+            }
+        }
         self.commands.push(Command::LfbWrite {
             buffer: buffer.color(),
             rect,

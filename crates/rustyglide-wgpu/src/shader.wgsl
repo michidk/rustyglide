@@ -15,6 +15,8 @@ struct State {
     detail1: vec4<f32>,
     screen: vec4<f32>,
     fog_table: array<vec4<u32>, 4>,
+    mipmap: vec4<u32>,
+    blend: vec4<u32>,
 }
 
 const FLAG_TMU0: u32 = 1u;
@@ -29,6 +31,7 @@ const FLAG_LFB_DEPTH: u32 = 64u;
 @group(1) @binding(1) var samp0: sampler;
 @group(1) @binding(2) var tex1: texture_2d<f32>;
 @group(1) @binding(3) var samp1: sampler;
+@group(2) @binding(0) var destination: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) pos: vec2<f32>,
@@ -66,6 +69,55 @@ fn vs_main(v: VertexIn) -> VertexOut {
     return out;
 }
 
+// Optional integer pixel pipeline. RGB565 reduction follows blending, so
+// later triangles read the same precision a Voodoo framebuffer stores.
+fn blend_factor(code: u32, src: vec4<f32>, dst: vec4<f32>, source: bool) -> vec4<f32> {
+    switch code {
+        case 0u: { return vec4<f32>(0.0); }
+        case 1u: { return vec4<f32>(src.a); }
+        case 2u: { return select(src, dst, source); }
+        case 3u: { return vec4<f32>(dst.a); }
+        case 4u: { return vec4<f32>(1.0); }
+        case 5u: { return vec4<f32>(1.0 - src.a); }
+        case 6u: { return vec4<f32>(1.0) - select(src, dst, source); }
+        case 7u: { return vec4<f32>(1.0 - dst.a); }
+        case 15u: { return select(vec4<f32>(src.rgb, 1.0), vec4<f32>(vec3<f32>(min(src.a, 1.0 - dst.a)), 1.0), source); }
+        default: { return vec4<f32>(0.0); }
+    }
+}
+
+fn pixel_color(color: vec4<f32>, position: vec4<f32>) -> vec4<f32> {
+    if (st.flags.x & 128u) == 0u { return color; }
+    let src = round(clamp(color, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0);
+    let dst = round(textureLoad(destination, vec2<i32>(position.xy), 0) * 255.0);
+    let sn = src / 255.0;
+    let dn = dst / 255.0;
+    let sf = blend_factor(st.blend.x, sn, dn, true);
+    let df = blend_factor(st.blend.y, sn, dn, false);
+    let sa = blend_factor(st.blend.z, sn, dn, true).a;
+    let da = blend_factor(st.blend.w, sn, dn, false).a;
+    var c = clamp(floor(vec4<f32>(src.rgb * sf.rgb + dst.rgb * df.rgb, src.a * sa + dst.a * da)), vec4<f32>(0.0), vec4<f32>(255.0));
+    let scale = f32(textureDimensions(destination).x) / st.screen.x;
+    let x = u32(position.x / scale) & 3u;
+    let y = u32(position.y / scale) & 3u;
+    let mode = (st.flags.x >> 8u) & 3u;
+    let matrix4 = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+    let matrix2 = array<u32, 4>(2u, 10u, 14u, 6u);
+    var d = 0.0;
+    if mode == 1u { d = f32(matrix2[(y & 1u) * 2u + (x & 1u)]); }
+    if mode == 2u { d = f32(matrix4[y * 4u + x]); }
+    var reduced = floor(c.rgb / vec3<f32>(8.0, 4.0, 8.0));
+    if mode != 0u {
+        // The DAC's component correction is applied before the Bayer threshold.
+        let corrected = c.rgb * vec3<f32>(2.0, 4.0, 2.0) - floor(c.rgb / 16.0)
+            + floor(c.rgb / vec3<f32>(128.0, 64.0, 128.0));
+        reduced = floor((corrected + vec3<f32>(d)) / 16.0);
+    }
+    let q = vec3<u32>(clamp(reduced, vec3<f32>(0.0), vec3<f32>(31.0, 63.0, 31.0)));
+    let expanded = vec3<u32>((q.r << 3u) | (q.r >> 2u), (q.g << 2u) | (q.g >> 4u), (q.b << 3u) | (q.b >> 2u));
+    return vec4<f32>(vec3<f32>(expanded) / 255.0, c.a / 255.0);
+}
+
 // ---- Combine units ----------------------------------------------------------
 
 fn zero_other(f: u32) -> bool {
@@ -89,7 +141,9 @@ fn combine_rgb(f: u32, factor: vec3<f32>, local: vec3<f32>, other: vec3<f32>, lo
     if sub_local(f) {
         c = c - local;
     }
-    c = c * factor;
+    if (st.flags.x & 128u) != 0u {
+        c = floor(c * 255.0 * (round(factor * 255.0) + 1.0) / 256.0) / 255.0;
+    } else { c = c * factor; }
     if add_local(f) {
         c = c + local;
     } else if add_local_alpha(f) {
@@ -104,7 +158,9 @@ fn combine_a(f: u32, factor: f32, local: f32, other: f32, invert: bool) -> f32 {
     if sub_local(f) {
         c = c - local;
     }
-    c = c * factor;
+    if (st.flags.x & 128u) != 0u {
+        c = floor(c * 255.0 * (round(factor * 255.0) + 1.0) / 256.0) / 255.0;
+    } else { c = c * factor; }
     if add_local(f) || add_local_alpha(f) {
         c = c + local;
     }
@@ -160,6 +216,28 @@ fn lod_of(uv: vec2<f32>, size: vec2<f32>) -> f32 {
     let dy = dpdy(uv * size);
     let rho = max(dot(dx, dx), dot(dy, dy));
     return 0.5 * log2(max(rho, 1e-12));
+}
+
+// Split chains keep their actual absolute LOD parity. The two TMUs select
+// adjacent levels; no absent level may be sampled or synthesized.
+fn split_level(word: u32, lod: f32) -> f32 {
+    let first = i32((word >> 4u) & 15u);
+    let last = i32((word >> 8u) & 15u);
+    let parity = select(1, 0, (word & 3u) == 1u);
+    let low = first + select(1, 0, (first & 1) == parity);
+    let high = last - select(1, 0, (last & 1) == parity);
+    if low > high { return -1.0; }
+    var level = i32(floor(clamp(lod + f32(first), f32(first), f32(last))));
+    level += select(1, 0, (level & 1) == parity);
+    return f32(clamp(level, low, high) - first);
+}
+
+fn split_fraction(word: u32, lod: f32) -> f32 {
+    let first = f32((word >> 4u) & 15u);
+    let last = f32((word >> 8u) & 15u);
+    let level = clamp(lod + first, first, last);
+    let f = fract(level);
+    return select(f, 1.0 - f, (u32(floor(level)) & 1u) != 0u && (word & 3u) != 3u && (word & 65536u) != 0u);
 }
 
 fn detail_factor(d: vec4<f32>, lod: f32) -> f32 {
@@ -260,16 +338,28 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     let size1 = vec2<f32>(textureDimensions(tex1));
     let lod0 = lod_of(uv0, size0) + st.bias.x;
     let lod1 = lod_of(uv1, size1) + st.bias.y;
-    let s0 = textureSampleBias(tex0, samp0, uv0, st.bias.x);
-    let s1 = textureSampleBias(tex1, samp1, uv1, st.bias.y);
+    var s0 = textureSampleBias(tex0, samp0, uv0, st.bias.x);
+    var s1 = textureSampleBias(tex1, samp1, uv1, st.bias.y);
+    // Evaluate explicit samples unconditionally so derivative uniformity does
+    // not depend on which levels a draw holds.
+    let level0 = split_level(st.mipmap.x, select(0.0, lod0, (st.mipmap.x & 12288u) != 0u));
+    let level1 = split_level(st.mipmap.y, select(0.0, lod1, (st.mipmap.y & 12288u) != 0u));
+    let split0 = textureSampleLevel(tex0, samp0, uv0, max(level0, 0.0));
+    let split1 = textureSampleLevel(tex1, samp1, uv1, max(level1, 0.0));
+    if (st.mipmap.x & 3u) != 3u {
+        s0 = select(vec4<f32>(0.0), split0, level0 >= 0.0 && (st.mipmap.x & 3u) != 0u);
+    }
+    if (st.mipmap.y & 3u) != 3u {
+        s1 = select(vec4<f32>(0.0), split1, level1 >= 0.0 && (st.mipmap.y & 3u) != 0u);
+    }
 
     let flags = st.flags.x;
     var t1 = vec4<f32>(0.0);
     if (flags & FLAG_TMU1) != 0u {
-        t1 = tmu_combine(st.combine.w, s1, vec4<f32>(0.0), detail_factor(st.detail1, lod1), fract(lod1));
+        t1 = tmu_combine(st.combine.w, s1, vec4<f32>(0.0), detail_factor(st.detail1, lod1), split_fraction(st.mipmap.y, lod1));
     }
     let local0 = select(vec4<f32>(0.0), s0, (flags & FLAG_TMU0) != 0u);
-    let texel = tmu_combine(st.combine.z, local0, t1, detail_factor(st.detail0, lod0), fract(lod0));
+    let texel = tmu_combine(st.combine.z, local0, t1, detail_factor(st.detail0, lod0), split_fraction(st.mipmap.x, lod0));
 
     let iter = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
     let cc = st.combine.x;
@@ -332,7 +422,7 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     }
 
     var out: FragmentOut;
-    out.color = vec4<f32>(apply_fog(rgb, iter.a, in.ooz, in.oow), alpha);
+    out.color = pixel_color(vec4<f32>(apply_fog(rgb, iter.a, in.ooz, in.oow), alpha), in.position);
     out.depth = depth_value(in.ooz, in.oow);
     return out;
 }
@@ -357,7 +447,7 @@ fn fs_lfb(in: VertexOut) -> FragmentOut {
         }
     }
     var out: FragmentOut;
-    out.color = color;
+    out.color = pixel_color(color, in.position);
     let lfb_depth = (round(extra.g * 255.0) * 256.0 + round(extra.b * 255.0)) / 65535.0;
     out.depth = select(st.bias.w, lfb_depth, (flags & FLAG_LFB_DEPTH) != 0u);
     return out;
@@ -367,7 +457,7 @@ fn fs_lfb(in: VertexOut) -> FragmentOut {
 @fragment
 fn fs_clear(in: VertexOut) -> FragmentOut {
     var out: FragmentOut;
-    out.color = st.constant;
+    out.color = pixel_color(st.constant, in.position);
     out.depth = st.bias.w;
     return out;
 }

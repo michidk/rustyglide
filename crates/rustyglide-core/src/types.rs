@@ -22,7 +22,7 @@ impl std::error::Error for InvalidValue {}
 macro_rules! glide_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $value:expr),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+        #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
         #[repr(u32)]
         pub enum $name {
             #[default]
@@ -240,7 +240,7 @@ glide_enum!(
 );
 
 /// `GrFogMode_t`: a base mode plus the `MULT2`/`ADD2` two-pass flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FogMode(pub u32);
 
 impl FogMode {

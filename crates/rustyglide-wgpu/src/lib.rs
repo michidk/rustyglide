@@ -70,6 +70,7 @@ struct Presenter {
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     encodes_srgb: bool,
+    gamma_table: wgpu::Buffer,
 }
 
 /// One recorded draw.
@@ -95,6 +96,7 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     module: wgpu::ShaderModule,
     texture_layout: wgpu::BindGroupLayout,
+    destination_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<(Kind, PipelineKey), wgpu::RenderPipeline>,
     state_layout: wgpu::BindGroupLayout,
@@ -308,9 +310,13 @@ impl Renderer {
             label: Some("textures"),
             entries: &[texture_entry(0), sampler_entry(1), texture_entry(2), sampler_entry(3)],
         });
+        let destination_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("destination"),
+            entries: &[texture_entry(0)],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glide"),
-            bind_group_layouts: &[Some(&state_layout), Some(&texture_layout)],
+            bind_group_layouts: &[Some(&state_layout), Some(&texture_layout), Some(&destination_layout)],
             immediate_size: 0,
         });
         let state_buffer = Self::state_buffer(&device, 64);
@@ -347,6 +353,7 @@ impl Renderer {
             depth_view,
             module,
             texture_layout,
+            destination_layout,
             pipeline_layout,
             pipelines: HashMap::new(),
             state_layout,
@@ -599,9 +606,11 @@ impl Renderer {
                     let (target, bind_group) = (self.target_index(buffer), self.texture_group(textures));
                     frame.push(target, Kind::Draw, pipeline, &state, bind_group, scissor, &vertices);
                 }
-                Command::Clear { buffer, rect, color, depth, write_rgb, write_alpha, write_depth } => {
+                Command::Clear { buffer, rect, color, depth, write_rgb, write_alpha, write_depth, pixel_mode } => {
                     let mut state = zeroed_state(self.size);
                     state.constant = color;
+                    state.flags[0] = pixel_mode;
+                    state.blend = [4, 0, 4, 0];
                     state.bias[3] = depth;
                     let key = plain_key(write_depth, write_rgb, write_alpha);
                     let (target, bind_group) = (self.target_index(buffer), self.texture_group([None, None]));
@@ -669,27 +678,73 @@ impl Renderer {
         }
         let (tw, th) = (self.size.0 * self.scale, self.size.1 * self.scale);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let accurate = |op: &Op| {
+            let at = op.state_offset as usize + 16;
+            u32::from_ne_bytes(states[at..at + 4].try_into().expect("state flags")) & 128 != 0
+        };
+        let feedback_size = if ops.iter().any(accurate) { (tw, th) } else { (1, 1) };
+        let destination = target_texture(&self.device, "blend destination", feedback_size, COLOR_FORMAT);
+        let destination_view = destination.create_view(&Default::default());
+        let destination_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blend destination"),
+            layout: &self.destination_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&destination_view),
+            }],
+        });
+        let scissor = |op: &Op| {
+            let scale = self.scale;
+            let x0 = (op.scissor.x * scale).min(tw);
+            let y0 = (op.scissor.y * scale).min(th);
+            let x1 = ((op.scissor.x + op.scissor.width) * scale).min(tw);
+            let y1 = ((op.scissor.y + op.scissor.height) * scale).min(th);
+            (x1 > x0 && y1 > y0 && !op.vertices.is_empty()).then_some((x0, y0, x1 - x0, y1 - y0))
+        };
         let mut i = 0;
         while i < ops.len() {
-            let target = ops[i].target;
-            let mut pass = target_pass(&mut encoder, "glide", &self.color_views[target], &self.depth_view, false);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            while i < ops.len() && ops[i].target == target {
-                let op = &ops[i];
+            let op = &ops[i];
+            if accurate(op) {
                 i += 1;
-                let s = self.scale;
-                let x0 = (op.scissor.x * s).min(tw);
-                let y0 = (op.scissor.y * s).min(th);
-                let x1 = ((op.scissor.x + op.scissor.width) * s).min(tw);
-                let y1 = ((op.scissor.y + op.scissor.height) * s).min(th);
-                if x1 <= x0 || y1 <= y0 || op.vertices.is_empty() {
-                    continue;
+                let Some((x, y, w, h)) = scissor(op) else { continue };
+                // A triangle may overlap earlier triangles in this batch.
+                // Each snapshot therefore follows the preceding triangle.
+                for start in (op.vertices.start..op.vertices.end).step_by(3) {
+                    encoder.copy_texture_to_texture(
+                        self.color[op.target].as_image_copy(),
+                        destination.as_image_copy(),
+                        wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                    );
+                    let mut pass = target_pass(
+                        &mut encoder,
+                        "hardware pixels",
+                        &self.color_views[op.target],
+                        &self.depth_view,
+                        false,
+                    );
+                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    pass.set_pipeline(&self.pipelines[&(op.kind, op.key)]);
+                    pass.set_bind_group(0, &self.state_group, &[op.state_offset]);
+                    pass.set_bind_group(1, &op.bind_group, &[]);
+                    pass.set_bind_group(2, &destination_group, &[]);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(start..(start + 3).min(op.vertices.end), 0..1);
                 }
-                pass.set_pipeline(&self.pipelines[&(op.kind, op.key)]);
-                pass.set_bind_group(0, &self.state_group, &[op.state_offset]);
-                pass.set_bind_group(1, &op.bind_group, &[]);
-                pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                pass.draw(op.vertices.clone(), 0..1);
+            } else {
+                let target = op.target;
+                let mut pass = target_pass(&mut encoder, "glide", &self.color_views[target], &self.depth_view, false);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_bind_group(2, &destination_group, &[]);
+                while i < ops.len() && ops[i].target == target && !accurate(&ops[i]) {
+                    let op = &ops[i];
+                    i += 1;
+                    let Some((x, y, w, h)) = scissor(op) else { continue };
+                    pass.set_pipeline(&self.pipelines[&(op.kind, op.key)]);
+                    pass.set_bind_group(0, &self.state_group, &[op.state_offset]);
+                    pass.set_bind_group(1, &op.bind_group, &[]);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(op.vertices.clone(), 0..1);
+                }
             }
         }
         self.queue.submit([encoder.finish()]);
@@ -780,6 +835,15 @@ impl Renderer {
 
     /// Shows the front buffer in the window, then runs `hook`.
     pub fn present(&mut self, gamma: f32, hook: Option<&mut PresentHook>) {
+        let ramp = std::array::from_fn(|i| {
+            let x = (i as f32 / 255.0).powf(1.0 / gamma.max(0.01));
+            [x, x, x, 1.0]
+        });
+        self.present_with_gamma_table(&ramp, hook);
+    }
+
+    /// Present through an RGB DAC table without modifying framebuffer pixels.
+    pub fn present_with_gamma_table(&mut self, ramp: &[[f32; 4]; 256], hook: Option<&mut PresentHook>) {
         self.front_dirty = false;
         let Some(p) = &mut self.presenter else { return };
         let frame = match p.surface.get_current_texture() {
@@ -791,8 +855,9 @@ impl Renderer {
             _ => return,
         };
         let view = frame.texture.create_view(&Default::default());
-        let params = [1.0 / gamma.max(0.01), if p.encodes_srgb { 1.0 } else { 0.0 }, 0.0, 0.0];
+        let params = [0.0, if p.encodes_srgb { 1.0 } else { 0.0 }, 0.0, 0.0];
         self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&params));
+        self.queue.write_buffer(&p.gamma_table, 0, bytemuck::cast_slice(ramp));
         let target = (self.size.0 * self.scale, self.size.1 * self.scale);
         let (viewport, integer) = present_viewport((p.config.width, p.config.height), target, self.integer_scale);
         let sampler = if integer { &self.point_sampler } else { &p.sampler };
@@ -806,6 +871,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: p.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: p.gamma_table.as_entire_binding() },
             ],
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -895,6 +961,16 @@ impl Presenter {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -934,7 +1010,13 @@ impl Presenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Ok(Self { surface, config, pipeline, layout, sampler, params, encodes_srgb: format.is_srgb() })
+        let gamma_table = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RGB gamma table"),
+            size: 4096,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self { surface, config, pipeline, layout, sampler, params, gamma_table, encodes_srgb: format.is_srgb() })
     }
 }
 
@@ -1083,5 +1165,104 @@ mod surface_format_tests {
         assert_eq!(surface_format(&[Rgba16Float, Rgba8UnormSrgb]), Some(Rgba8UnormSrgb));
         assert_eq!(surface_format(&[Rgba16Float]), Some(Rgba16Float));
         assert_eq!(surface_format(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod gamma_tests {
+    use super::*;
+    use wgpu::util::DeviceExt;
+
+    #[test]
+    fn presentation_uses_independent_arbitrary_rgb_tables() {
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                assert_ne!(std::env::var("RUSTYGLIDE_REQUIRE_GPU").as_deref(), Ok("1"), "{e}");
+                return;
+            }
+        };
+        let r = Renderer::new(&gpu, None, (1, 1), 1).unwrap();
+        gpu.queue.write_texture(
+            r.color[0].as_image_copy(),
+            &[64, 128, 192, 255],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test DAC"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("present.wgsl").into()),
+        });
+        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("test DAC"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_present"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_present"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let params = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[0.0f32; 4]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let ramp: [[f32; 4]; 256] =
+            std::array::from_fn(|i| [(255 - i) as f32 / 255.0, 37.0 / 255.0, (i * i) as f32 / 65025.0, 1.0]);
+        let table = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&ramp),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&r.color_views[0]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&r.point_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: table.as_entire_binding() },
+            ],
+        });
+        let output = target_texture(&gpu.device, "DAC test result", (1, 1), COLOR_FORMAT);
+        let view = output.create_view(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        assert_eq!(r.read_texture(&output, wgpu::TextureAspect::All), [191, 37, 145, 255]);
+        assert_eq!(r.read_color(Buffer::Front), [64, 128, 192, 255], "DAC must not alter LFB reads");
     }
 }

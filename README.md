@@ -74,6 +74,7 @@ Settings come from the environment:
 | `RUSTYGLIDE_TEXTURE_MEMORY_MB` | Texture memory per unit (default 4). |
 | `RUSTYGLIDE_FILTER` | `point` or `bilinear` overrides the game's texture filter. |
 | `RUSTYGLIDE_NO_MIPMAPS` | `1` ignores mipmapping. |
+| `RUSTYGLIDE_HARDWARE_PIXELS` | `1` enables integer combiner arithmetic, RGB565 storage and dithering. Blending copies the destination per triangle, so this mode favors fidelity over speed. |
 | `RUSTYGLIDE_LOG` | Write rustyglide's and wgpu's messages to this file (or `stderr`); `RUSTYGLIDE_LOG_LEVEL` sets `error` to `trace`. |
 | `WGPU_BACKEND` | `vulkan`, `metal`, `dx12` or `gl`. |
 
@@ -134,3 +135,42 @@ rustyglide grew out of work on *The Elder Scrolls Adventures: Redguard* (1998):
 
 MIT OR Apache-2.0. See [THIRD_PARTY.md](THIRD_PARTY.md) for the sources that
 informed it.
+
+### Fidelity and command recordings
+
+Glide 3 clip vertices distinguish W from reciprocal Q, preserve packed ARGB
+colors, and scale normalized texture coordinates for each texture aspect.
+Opaque state snapshots include the vertex layout, viewport, depth range and
+multibase texture addresses. Gamma tables retain independent RGB ramps and
+apply during presentation; framebuffer reads remain before gamma correction.
+
+Split even/odd mipmap chains select their stored levels explicitly. The optional
+hardware pixel mode quantizes after blending, so overlapping triangles read the
+previous triangle's RGB565 result. The default renderer keeps RGBA8 precision.
+This is a compatibility option, not a claim of bit-exact Voodoo emulation.
+
+Native callers can record a context from its first command:
+
+```rust,ignore
+let mut glide = Glide::new(Settings::default());
+glide.start_capture("scene.rgcap")?; // Before sst_win_open and texture uploads.
+// Open the context, upload textures and draw.
+glide.stop_capture(); // Flushes pending commands before finalizing.
+```
+
+A recording owns texture uploads and per-draw state, without guest pointers or
+game executable code. Each chunk is limited to 64 MiB. Keep recordings from
+commercial games local, as their textures may be included. The versioned format
+is for regression testing, not a stable interchange protocol. Capture one
+context per file. Closing the context finalizes its recording.
+
+Export a recording's raw back buffer, or add `front` after the output path for
+the front buffer:
+
+```sh
+cargo run -p rustyglide-scenes --example replay -- scene.rgcap scene.png
+```
+
+The GPU regression suite records all feature scenes and replays them on fresh
+renderers, comparing the resulting framebuffer bytes. These comparisons exclude
+the presentation gamma table and window scaling.

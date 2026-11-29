@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 
 /// Per-TMU texture coordinates of a `GrVertex`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct GrTmuVertex {
     /// s/w, scaled so that 256 spans the texture's long side.
     pub sow: f32,
@@ -16,7 +16,7 @@ pub struct GrTmuVertex {
 
 /// Glide 2's `GrVertex` with two TMUs: 60 bytes, the layout games pass by pointer.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct GrVertex {
     pub x: f32,
     pub y: f32,
@@ -38,7 +38,7 @@ const _: () = assert!(std::mem::size_of::<GrVertex>() == 60);
 /// The vertex format of the renderer: screen position with an upper-left
 /// origin, Glide depth values, color in 0..=255 and per-TMU s/w, t/w, 1/w.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct DrawVertex {
     pub pos: [f32; 2],
     pub ooz: f32,

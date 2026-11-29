@@ -109,3 +109,35 @@ fn state_round_trips() {
     c.set_state(&blob);
     assert_eq!(c.shader_state(&[None, None]), saved);
 }
+
+#[test]
+fn gamma_tables_preserve_channels_and_arbitrary_ramps() {
+    let mut c = open();
+    let red: Vec<u32> = (0..256).rev().collect();
+    let green = vec![37; 256];
+    let blue: Vec<u32> = (0..256).collect();
+    c.load_gamma_table(&red, &green, &blue);
+    assert_eq!(c.gamma_table()[64], [191.0 / 255.0, 37.0 / 255.0, 64.0 / 255.0, 1.0]);
+    c.gamma_correction_rgb(1.0, 2.0, 1.0);
+    assert_eq!(c.gamma_table()[64][0], 64.0 / 255.0);
+    assert!((c.gamma_table()[64][1] - (64.0f32 / 255.0).sqrt()).abs() < 1e-6);
+    let before = *c.gamma_table();
+    c.gamma_correction_rgb(1.0, f32::NAN, 1.0);
+    assert_eq!(c.gamma_table(), &before);
+    c.load_gamma_table(&[], &[], &[]);
+    assert_eq!(c.gamma_table(), &before);
+}
+
+#[test]
+fn state_restores_multibase_addresses_and_enable() {
+    let mut c = open();
+    c.tex_multibase(Tmu::Tmu0, true);
+    c.tex_multibase_address(Tmu::Tmu0, TexBaseRange::B256, 0x1000);
+    let mut blob = [0; 272];
+    c.get_state(&mut blob);
+    c.tex_multibase(Tmu::Tmu0, false);
+    c.tex_multibase_address(Tmu::Tmu0, TexBaseRange::B256, 0x2000);
+    c.set_state(&blob);
+    assert!(c.tmus[0].multibase);
+    assert_eq!(c.tmus[0].multibase_address[0], 0x1000);
+}

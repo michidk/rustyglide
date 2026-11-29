@@ -262,7 +262,7 @@ impl TmuMemory {
 
 /// Decodes the mipmap chain of a texture into RGBA8 levels, largest first,
 /// reading each level at `level_address`. Levels this TMU does not hold (split
-/// even/odd textures) are filled by downsampling the previous level.
+/// even/odd textures) are zero-filled and never selected by the shader.
 pub fn decode_chain(
     memory: &TmuMemory,
     even_odd: u32,
@@ -279,32 +279,11 @@ pub fn decode_chain(
             let mut rgba = Vec::new();
             decode(info.format, src, texels, tables, &mut rgba);
             levels.push((w, h, rgba));
-        } else if let Some(prev) = levels.last() {
-            levels.push((w, h, downsample(prev, w, h)));
         } else {
             levels.push((w, h, vec![0; texels * 4]));
         }
     }
     levels
-}
-
-fn downsample((pw, ph, src): &(u32, u32, Vec<u8>), w: u32, h: u32) -> Vec<u8> {
-    let (sx, sy) = (pw / w, ph / h);
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..4 {
-                let mut sum = 0u32;
-                for dy in 0..sy {
-                    for dx in 0..sx {
-                        sum += src[(((y * sy + dy) * pw + x * sx + dx) * 4 + c) as usize] as u32;
-                    }
-                }
-                out.push((sum / (sx * sy)) as u8);
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

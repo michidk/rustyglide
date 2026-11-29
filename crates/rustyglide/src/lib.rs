@@ -63,6 +63,7 @@ impl Settings {
             Some("bilinear") => Some(FilterMode::Bilinear),
             _ => None,
         };
+        s.core.hardware_pixels = var("HARDWARE_PIXELS").is_some_and(|v| v != "0");
         s.core.disable_mipmaps = var("NO_MIPMAPS").is_some_and(|v| v != "0");
         s.integer_scale = var("INTEGER_SCALE").is_some_and(|v| v != "0");
         s
@@ -123,6 +124,8 @@ pub struct Glide {
     /// The last color buffer read back, valid until anything is drawn. Hosts
     /// such as DOSBox lock the frame buffer for reading many times per frame,
     /// and every GPU read-back stalls rendering.
+    capture: Option<capture::Recorder<std::fs::File>>,
+    presented_gamma: Option<[[f32; 4]; 256]>,
     read_cache: Option<(Buffer, Vec<u8>)>,
 }
 
@@ -141,7 +144,15 @@ impl std::ops::DerefMut for Glide {
 
 impl Glide {
     pub fn new(settings: Settings) -> Self {
-        Self { core: Context::new(settings.core.clone()), settings, renderer: None, hook: None, read_cache: None }
+        Self {
+            core: Context::new(settings.core.clone()),
+            settings,
+            renderer: None,
+            hook: None,
+            capture: None,
+            presented_gamma: None,
+            read_cache: None,
+        }
     }
 
     /// `grSstWinOpen`. A `Resolution::None` takes the target's size.
@@ -178,11 +189,16 @@ impl Glide {
         };
         renderer.integer_scale = self.settings.integer_scale;
         self.renderer = Some(renderer);
+        self.presented_gamma = None;
         self.core.win_open(size.0, size.1, color_format, origin);
         Ok(())
     }
 
     pub fn sst_win_close(&mut self) {
+        if self.capture.is_some() {
+            self.stop_capture();
+        }
+        self.presented_gamma = None;
         self.core.take_commands();
         self.core.win_close();
         self.renderer = None;
@@ -206,16 +222,39 @@ impl Glide {
         self.renderer.as_ref()
     }
 
+    /// Record commands from the beginning of a context. Call before opening
+    /// the window so texture uploads cannot precede the recording.
+    pub fn start_capture(&mut self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        if self.core.is_open() {
+            return Err(std::io::Error::other("start capture before opening Glide"));
+        }
+        self.capture = Some(capture::Recorder::new(std::fs::File::create(path)?)?);
+        Ok(())
+    }
+
+    pub fn stop_capture(&mut self) {
+        self.flush();
+        self.capture = None;
+    }
+
     /// Sends pending work to the GPU. Shows the front buffer if it was drawn to.
     pub fn flush(&mut self) {
         let commands = self.core.take_commands();
+        if !commands.is_empty()
+            && let Some(recorder) = &mut self.capture
+            && let Err(e) = recorder.record(self.core.screen_size(), &commands)
+        {
+            log::error!("command capture failed: {e}");
+            self.capture = None;
+        }
         if !commands.is_empty() {
             self.read_cache = None;
         }
-        let gamma = self.core.gamma();
+        let gamma = self.core.gamma_table();
         let Some(r) = &mut self.renderer else { return };
-        if r.execute(commands) || r.front_dirty() {
-            r.present(gamma, self.hook.as_mut());
+        if r.execute(commands) || r.front_dirty() || self.presented_gamma.as_ref() != Some(gamma) {
+            r.present_with_gamma_table(gamma, self.hook.as_mut());
+            self.presented_gamma = Some(*gamma);
         }
     }
 

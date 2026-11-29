@@ -191,6 +191,23 @@ pub unsafe fn download_table(call: &str, tmu: c_int, kind: u32, data: *const c_v
     }
 }
 
+/// Version-specific state kept in the unused tail of the opaque state blob.
+/// Frontend snapshots follow `rustyglide::STATE_BYTES`.
+pub trait VersionHooks {
+    fn save(_out: &mut [u8]) {}
+    fn restore(_data: &[u8]) {}
+    fn reset() {}
+    fn valid_open(_refresh: c_int, _colors: c_int, _aux: c_int) -> bool {
+        true
+    }
+    fn opened() -> FxBool {
+        1
+    }
+    fn closed() {}
+}
+pub struct Glide2Hooks;
+impl VersionHooks for Glide2Hooks {}
+
 /// Expands the exports Glide 2 and Glide 3 share into the calling crate, as
 /// `pub mod common` re-exported at its root. `lod` and `aspect` map the
 /// library's LOD and aspect values to Glide 2 numbering.
@@ -200,6 +217,9 @@ macro_rules! common_exports {
         $crate::common_exports!(lod = |v| v as u32, aspect = |v| v as u32);
     };
     (lod = $lod:expr, aspect = $aspect:expr) => {
+        $crate::common_exports!(lod = $lod, aspect = $aspect, hooks = $crate::Glide2Hooks);
+    };
+    (lod = $lod:expr, aspect = $aspect:expr, hooks = $hooks:ty) => {
         pub mod common {
             #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
             use $crate::rustyglide::combine::{Combine, TexCombine};
@@ -247,6 +267,7 @@ macro_rules! common_exports {
                 $crate::rustyglide::logging::init_from_env();
                 let mut guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.0.is_none() {
+                    <$hooks as VersionHooks>::reset();
                     guard.0 = Some(State {
                         glide: Glide::new(Settings::from_env()),
                         error_callback: None,
@@ -261,6 +282,7 @@ macro_rules! common_exports {
                 let mut guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(mut s) = guard.0.take() {
                     s.glide.sst_win_close();
+                    <$hooks as VersionHooks>::closed();
                 }
             }
 
@@ -271,7 +293,9 @@ macro_rules! common_exports {
                 }
                 // SAFETY: the game passes a GrState, 312 bytes.
                 let out = unsafe { std::slice::from_raw_parts_mut(state.cast::<u8>(), GR_STATE_SIZE) };
+                out.fill(0);
                 glide(|g| g.get_state(out));
+                <$hooks as VersionHooks>::save(&mut out[$crate::rustyglide::STATE_BYTES..]);
             }
 
             #[unsafe(no_mangle)]
@@ -279,6 +303,7 @@ macro_rules! common_exports {
                 // SAFETY: the game passes a GrState it got from grGlideGetState.
                 let data = unsafe { slice(state.cast::<u8>(), GR_STATE_SIZE) };
                 glide(|g| g.set_state(data));
+                if data.len() == GR_STATE_SIZE { <$hooks as VersionHooks>::restore(&data[$crate::rustyglide::STATE_BYTES..]); }
             }
 
             #[unsafe(no_mangle)]
@@ -302,6 +327,7 @@ macro_rules! common_exports {
                 _color_buffers: c_int,
                 _aux_buffers: c_int,
             ) -> FxBool {
+                if !<$hooks as VersionHooks>::valid_open(_refresh, _color_buffers, _aux_buffers) { return 0; }
                 let (Some(resolution), Some(color_format), Some(origin)) = (
                     arg::<Resolution>("grSstWinOpen", resolution),
                     arg::<ColorFormat>("grSstWinOpen", color_format),
@@ -312,7 +338,7 @@ macro_rules! common_exports {
                 let target = window_target(hwnd, resolution.size());
                 $crate::log::info!("grSstWinOpen: window {hwnd:#x}, {resolution:?}, {color_format:?}, {origin:?}");
                 glide(|g| match g.sst_win_open(target, resolution, color_format, origin) {
-                    Ok(()) => 1,
+                    Ok(()) => { <$hooks as VersionHooks>::reset(); <$hooks as VersionHooks>::opened() },
                     Err(e) => {
                         $crate::log::error!("grSstWinOpen: {e}");
                         0

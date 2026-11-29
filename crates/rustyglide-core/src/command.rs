@@ -11,7 +11,7 @@ pub type TextureId = u32;
 /// `shader.wgsl`; every field is a 16-byte vector so it matches WGSL's
 /// uniform layout without padding rules.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ShaderState {
     /// Packed color combine, alpha combine, TMU0 combine, TMU1 combine.
     pub combine: [u32; 4],
@@ -33,6 +33,10 @@ pub struct ShaderState {
     pub screen: [f32; 4],
     /// The 64-entry fog table, four entries per word.
     pub fog_table: [u32; 16],
+    /// Per TMU: level mask, first absolute LOD, last LOD, mip mode and blend.
+    pub mipmap: [u32; 4],
+    /// RGB and alpha source/destination factors, for hardware pixel blending.
+    pub blend: [u32; 4],
 }
 
 /// Bits of `ShaderState::flags[0]`.
@@ -48,7 +52,7 @@ pub mod flag {
 }
 
 /// Source and destination blend factors for color and alpha, Glide values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Blend {
     pub rgb_src: crate::types::BlendFactor,
     pub rgb_dst: crate::types::BlendFactor,
@@ -57,7 +61,7 @@ pub struct Blend {
 }
 
 /// The fixed state a GPU pipeline is built for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     /// `None` when blending is off (ONE, ZERO).
     pub blend: Option<Blend>,
@@ -69,7 +73,7 @@ pub struct PipelineKey {
 }
 
 /// How a TMU's texture is sampled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SamplerKey {
     pub min: FilterMode,
     pub mag: FilterMode,
@@ -80,14 +84,14 @@ pub struct SamplerKey {
     pub clamp_t: ClampMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureBinding {
     pub texture: TextureId,
     pub sampler: SamplerKey,
 }
 
 /// A pixel rectangle with an upper-left origin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
@@ -96,7 +100,7 @@ pub struct Rect {
 }
 
 /// Triangles sharing one state, drawn into `buffer`.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct DrawBatch {
     pub buffer: Buffer,
     pub pipeline: PipelineKey,
@@ -106,7 +110,7 @@ pub struct DrawBatch {
     pub vertices: Vec<DrawVertex>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub enum Command {
     Draw(DrawBatch),
     /// Clears `rect` of `buffer`; each part only when its write flag is set.
@@ -118,6 +122,8 @@ pub enum Command {
         write_rgb: bool,
         write_alpha: bool,
         write_depth: bool,
+        /// Hardware pixel flag and dither mode, zero for RGBA8 clears.
+        pixel_mode: u32,
     },
     /// Adds a texture: RGBA8 levels, largest first.
     CreateTexture {

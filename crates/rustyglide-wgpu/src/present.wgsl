@@ -6,13 +6,15 @@ struct PresentOut {
 }
 
 struct PresentParams {
-    // x: 1/gamma, y: 1 when the target encodes sRGB itself.
+    // y: 1 when the target encodes sRGB itself.
     params: vec4<f32>,
 }
 
 @group(0) @binding(0) var present_tex: texture_2d<f32>;
 @group(0) @binding(1) var present_samp: sampler;
 @group(0) @binding(2) var<uniform> present: PresentParams;
+
+@group(0) @binding(3) var<uniform> gamma_table: array<vec4<f32>, 256>;
 
 @vertex
 fn vs_present(@builtin(vertex_index) i: u32) -> PresentOut {
@@ -26,7 +28,11 @@ fn vs_present(@builtin(vertex_index) i: u32) -> PresentOut {
 @fragment
 fn fs_present(in: PresentOut) -> @location(0) vec4<f32> {
     var c = textureSample(present_tex, present_samp, in.uv).rgb;
-    c = pow(c, vec3<f32>(present.params.x));
+    let index = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0;
+    let lo = vec3<u32>(floor(index));
+    let hi = min(lo + vec3<u32>(1u), vec3<u32>(255u));
+    c = mix(vec3<f32>(gamma_table[lo.r].r, gamma_table[lo.g].g, gamma_table[lo.b].b),
+            vec3<f32>(gamma_table[hi.r].r, gamma_table[hi.g].g, gamma_table[hi.b].b), fract(index));
     if present.params.y > 0.5 {
         // The target re-encodes to sRGB; hand it linear values so the
         // displayed pixels equal the Glide frame buffer.

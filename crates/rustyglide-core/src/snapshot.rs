@@ -9,7 +9,7 @@ use crate::types::*;
 use crate::{Blend, Context, TexSource};
 
 const MAGIC: u32 = 0x5247_5331; // "RGS1"
-pub const SIZE: usize = 45 * 4;
+pub const SIZE: usize = 53 * 4;
 const _: () = assert!(SIZE <= 272);
 
 fn get<T: TryFrom<u32> + Default>(v: u32) -> T {
@@ -93,7 +93,10 @@ pub fn save(c: &Context, out: &mut [u8]) {
             }
             None => w.extend([0, 0]),
         }
-        w.push(0);
+        w.push(t.multibase as u32);
+    }
+    for i in 0..2 {
+        w.extend(c.tmus.get(i).map_or([0; 4], |t| t.multibase_address));
     }
     debug_assert_eq!(w.len() * 4, SIZE);
     for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(w) {
@@ -152,6 +155,8 @@ pub fn restore(c: &mut Context, data: &[u8]) {
         t.ncc_select = get((m >> 7) & 1);
         t.lod_bias = f32::from_bits(w[base + 2]);
         let d = w[base + 3];
+        t.multibase = w[base + 6] & 1 != 0;
+        t.multibase_address.copy_from_slice(&w[45 + i * 4..49 + i * 4]);
         t.detail = (d as u8 as i8 as i32, (d >> 8) as u8, ((d >> 16) & 0xff) as f32 / 255.0);
         let s = w[base + 5];
         t.source = (s & 1 != 0).then(|| TexSource {

@@ -13,11 +13,14 @@ use glide_abi::rustyglide::types::*;
 use glide_abi::rustyglide::{GrTmuVertex, GrVertex};
 use glide_abi::*;
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
 
 pub use glide_abi::{GrLfbInfo, GrTexInfo};
 
-glide_abi::common_exports!(lod = crate::lod2, aspect = crate::aspect2);
+glide_abi::common_exports!(lod = crate::lod2, aspect = crate::aspect2, hooks = crate::Glide3Hooks);
 
 // ---- Vertex layout ----------------------------------------------------------------
 
@@ -54,6 +57,47 @@ impl Layout {
         Self { offsets: [-1; 12], clip_coords: 0, viewport: [0.0, 0.0, 640.0, 480.0], depth_range: [0.0, 1.0] };
 }
 
+static CONTEXT: AtomicU32 = AtomicU32::new(0);
+static NEXT_CONTEXT: AtomicU32 = AtomicU32::new(1);
+pub struct Glide3Hooks;
+impl VersionHooks for Glide3Hooks {
+    fn save(out: &mut [u8]) {
+        let l = layout();
+        // SAFETY: Layout has only initialized scalar fields and no padding.
+        let bytes = unsafe { std::slice::from_raw_parts((&l as *const Layout).cast::<u8>(), LAYOUT_SIZE) };
+        out[..4].copy_from_slice(b"RG3S");
+        out[4..4 + LAYOUT_SIZE].copy_from_slice(bytes);
+    }
+    fn restore(data: &[u8]) {
+        if data.get(..4) != Some(b"RG3S") || data.len() < 4 + LAYOUT_SIZE {
+            return;
+        }
+        // SAFETY: a complete Layout consists only of scalar fields.
+        let l = unsafe { data.as_ptr().add(4).cast::<Layout>().read_unaligned() };
+        update(|current| *current = l);
+    }
+    fn reset() {
+        update(|l| *l = Layout::RESET);
+    }
+    fn valid_open(refresh: c_int, colors: c_int, aux: c_int) -> bool {
+        refresh == 0 && colors == 2 && aux == 1
+    }
+    fn opened() -> FxBool {
+        let id = loop {
+            let id = NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed) & i32::MAX as u32;
+            if id != 0 {
+                break id;
+            }
+        };
+        CONTEXT.store(id, Ordering::Relaxed);
+        id as FxBool
+    }
+    fn closed() {
+        CONTEXT.store(0, Ordering::Relaxed);
+    }
+}
+const _: () = assert!(glide_abi::rustyglide::STATE_BYTES + 4 + LAYOUT_SIZE <= GR_STATE_SIZE);
+
 static LAYOUT: Mutex<Layout> = Mutex::new(Layout::RESET);
 
 fn layout() -> Layout {
@@ -77,11 +121,15 @@ unsafe fn read(l: &Layout, p: *const u8) -> GrVertex {
     };
     let mut v = GrVertex { x: f(XY, 0).unwrap_or(0.0), y: f(XY, 1).unwrap_or(0.0), ..Default::default() };
     v.ooz = f(Z, 0).unwrap_or(0.0);
-    v.oow = f(Q, 0).or(f(W, 0)).or(f(Q0, 0)).unwrap_or(1.0);
+    v.oow = if l.clip_coords != 0 {
+        f(W, 0).map(|w| if w == 0.0 { 1.0 } else { w.recip() }).or(f(Q, 0)).unwrap_or(1.0)
+    } else {
+        f(Q, 0).or(f(Q0, 0)).unwrap_or(1.0)
+    };
     if let Some(r) = f(RGB, 0) {
         (v.r, v.g, v.b) = (r, f(RGB, 1).unwrap_or(0.0), f(RGB, 2).unwrap_or(0.0));
     }
-    v.a = f(A, 0).unwrap_or(255.0);
+    v.a = f(A, 0).unwrap_or(if l.clip_coords != 0 { 1.0 } else { 255.0 });
     if l.offsets[PARGB] >= 0 {
         // SAFETY: as above; a packed ARGB word.
         let argb = unsafe { p.add(l.offsets[PARGB] as usize).cast::<u32>().read_unaligned() };
@@ -94,7 +142,9 @@ unsafe fn read(l: &Layout, p: *const u8) -> GrVertex {
         oow: f(q, 0).unwrap_or(oow),
     };
     let t0 = tmu(ST0, Q0, v.oow);
-    v.tmuvtx = [t0, if l.offsets[ST1] >= 0 { tmu(ST1, Q1, t0.oow) } else { t0 }];
+    let t1 =
+        if l.offsets[ST1] >= 0 { tmu(ST1, Q1, t0.oow) } else { GrTmuVertex { oow: f(Q1, 0).unwrap_or(t0.oow), ..t0 } };
+    v.tmuvtx = [t0, t1];
     if l.clip_coords != 0 {
         to_window(l, &mut v);
     }
@@ -104,21 +154,23 @@ unsafe fn read(l: &Layout, p: *const u8) -> GrVertex {
 /// Clip coordinates to window coordinates: perspective divide, viewport and
 /// depth range; colors arrive in 0..=1.
 fn to_window(l: &Layout, v: &mut GrVertex) {
-    let w = if v.oow == 0.0 { 1.0 } else { v.oow };
-    let oow = 1.0 / w;
+    let oow = v.oow;
     let [vx, vy, vw, vh] = l.viewport;
     v.x = vx + (v.x * oow + 1.0) * vw / 2.0;
     v.y = vy + (v.y * oow + 1.0) * vh / 2.0;
     let [n, f] = l.depth_range;
     v.ooz = ((v.ooz * oow) * (f - n) / 2.0 + (f + n) / 2.0) * 65535.0;
     v.oow = oow;
-    for c in [&mut v.r, &mut v.g, &mut v.b, &mut v.a] {
-        *c *= 255.0;
+    if l.offsets[PARGB] < 0 {
+        for c in [&mut v.r, &mut v.g, &mut v.b, &mut v.a] {
+            *c *= 255.0;
+        }
     }
-    // shortcut: texture coordinates are divided by w but not rescaled from
-    // 0..1; correct once a clip-space Glide 3 game shows how it scales them.
-    for t in &mut v.tmuvtx {
-        (t.sow, t.tow, t.oow) = (t.sow * oow, t.tow * oow, oow);
+    let scales = glide(|g| Some(g.texture_coordinate_scales())).unwrap_or([[256.0; 2]; 2]);
+    for (i, t) in v.tmuvtx.iter_mut().enumerate() {
+        t.sow *= oow * scales[i][0];
+        t.tow *= oow * scales[i][1];
+        t.oow = if l.offsets[if i == 0 { Q0 } else { Q1 }] >= 0 { t.oow * oow } else { oow };
     }
 }
 
@@ -414,37 +466,38 @@ pub extern "system" fn grFogMode(mode: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn grLoadGammaTable(entries: u32, red: *const u32, _green: *const u32, _blue: *const u32) {
-    // SAFETY: the game passes `entries` values per channel.
-    let red = unsafe { slice(red, entries as usize) };
-    // shortcut: one gamma value estimated from the red ramp's midpoint; the
-    // renderer applies a single exponent, not a table.
-    if let Some(&mid) = red.get(red.len() / 2)
-        && mid > 0
-        && mid < 255
-    {
-        let x = (red.len() / 2) as f32 / (red.len() - 1).max(1) as f32;
-        let gamma = x.ln() / (mid as f32 / 255.0).ln();
-        glide(|g| g.gamma_correction(gamma));
+pub unsafe extern "system" fn grLoadGammaTable(entries: u32, red: *const u32, green: *const u32, blue: *const u32) {
+    if entries == 0 || entries > 256 || red.is_null() || green.is_null() || blue.is_null() {
+        return;
     }
+    // SAFETY: the caller supplies entries readable words in each channel.
+    let (r, g, b) =
+        unsafe { (slice(red, entries as usize), slice(green, entries as usize), slice(blue, entries as usize)) };
+    glide(|gl| gl.load_gamma_table(r, g, b));
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn guGammaCorrectionRGB(red: f32, green: f32, blue: f32) {
-    glide(|g| g.gamma_correction((red + green + blue) / 3.0));
+    glide(|g| g.gamma_correction_rgb(red, green, blue));
 }
 
 // ---- Contexts, queries and stubs --------------------------------------------------
 
 #[unsafe(no_mangle)]
-pub extern "system" fn grSstWinClose(_context: u32) -> FxBool {
-    glide(|g| g.sst_win_close());
-    1
+pub extern "system" fn grSstWinClose(context: u32) -> FxBool {
+    glide(|g| {
+        if context == 0 || context != CONTEXT.load(Ordering::Relaxed) || !g.is_open() {
+            return 0;
+        }
+        g.sst_win_close();
+        Glide3Hooks::closed();
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn grSelectContext(_context: u32) -> FxBool {
-    1
+pub extern "system" fn grSelectContext(context: u32) -> FxBool {
+    glide(|g| (context != 0 && context == CONTEXT.load(Ordering::Relaxed) && g.is_open()) as FxBool)
 }
 
 #[unsafe(no_mangle)]
@@ -538,7 +591,10 @@ pub unsafe extern "system" fn grGet(name: u32, length: u32, params: *mut i32) ->
         // Statistics, busy, pending swaps and everything else read as zero.
         _ => Vec::new(),
     };
-    let n = (length / 4) as usize;
+    if values.is_empty() || length as usize != values.len() * 4 {
+        return 0;
+    }
+    let n = values.len();
     // SAFETY: the caller provides `length` bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(params, n) };
     out.fill(0);
@@ -566,7 +622,18 @@ pub unsafe extern "system" fn grQueryResolutions(template: *const GrResolution, 
     let t = unsafe { template.as_ref() }.copied();
     let matches: Vec<GrResolution> = (0x07..=0x0e)
         .map(|resolution| GrResolution { resolution, refresh: 0, num_color_buffers: 2, num_aux_buffers: 1 })
-        .filter(|r| t.is_none_or(|t| t.resolution == ANY || t.resolution == r.resolution))
+        .filter(|r| {
+            t.is_none_or(|t| {
+                [
+                    (t.resolution, r.resolution),
+                    (t.refresh, r.refresh),
+                    (t.num_color_buffers, r.num_color_buffers),
+                    (t.num_aux_buffers, r.num_aux_buffers),
+                ]
+                .iter()
+                .all(|&(want, have)| want == ANY || want == have)
+            })
+        })
         .collect();
     let bytes = (matches.len() * std::mem::size_of::<GrResolution>()) as i32;
     if !output.is_null() {
@@ -609,6 +676,80 @@ pub unsafe extern "system" fn grLfbWriteRegion(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn frontend_state_round_trips_projection_and_vertex_layout() {
+        // Exercise the hook directly to avoid requiring a window or global core.
+        let saved = layout();
+        update(|l| {
+            l.viewport = [13.0, 17.0, 320.0, 200.0];
+            l.offsets[Q1] = 48;
+            l.clip_coords = 1;
+        });
+        let mut bytes = [0; 132];
+        Glide3Hooks::save(&mut bytes);
+        Glide3Hooks::reset();
+        Glide3Hooks::restore(&bytes);
+        let l = layout();
+        assert_eq!(l.viewport, [13.0, 17.0, 320.0, 200.0]);
+        assert_eq!(l.offsets[Q1], 48);
+        assert_eq!(l.clip_coords, 1);
+        update(|l| *l = saved);
+    }
+
+    #[test]
+    fn clip_q_is_already_reciprocal_and_packed_colors_are_bytes() {
+        let mut l = Layout::RESET;
+        l.clip_coords = 1;
+        l.offsets[XY] = 0;
+        l.offsets[Q] = 8;
+        l.offsets[PARGB] = 12;
+        let data = [1.0f32.to_bits(), 0.0f32.to_bits(), 0.5f32.to_bits(), 0x80402010];
+        // SAFETY: each enabled attribute points into data.
+        let v = unsafe { read(&l, data.as_ptr().cast()) };
+        assert_eq!(v.x, 480.0);
+        assert_eq!(v.oow, 0.5);
+        assert_eq!([v.r, v.g, v.b, v.a], [64.0, 32.0, 16.0, 128.0]);
+    }
+
+    #[test]
+    fn clip_w_divides_coordinates_without_overwriting_tmu_q() {
+        let mut l = Layout::RESET;
+        l.clip_coords = 1;
+        l.offsets[W] = 0;
+        l.offsets[ST0] = 4;
+        l.offsets[Q0] = 12;
+        let data = [2.0f32, 0.25, 0.75, 0.25];
+        // SAFETY: each enabled attribute points into data.
+        let v = unsafe { read(&l, data.as_ptr().cast()) };
+        assert_eq!([v.tmuvtx[0].sow, v.tmuvtx[0].tow], [32.0, 96.0]);
+        assert_eq!(v.tmuvtx[0].oow, 0.125);
+        assert_eq!(v.a, 255.0);
+    }
+
+    #[test]
+    fn second_tmu_q_does_not_require_separate_texture_coordinates() {
+        let mut l = Layout::RESET;
+        l.clip_coords = 1;
+        l.offsets[W] = 0;
+        l.offsets[ST0] = 4;
+        l.offsets[Q0] = 12;
+        l.offsets[Q1] = 16;
+        let data = [2.0f32, 0.25, 0.75, 0.25, 0.75];
+        // SAFETY: every enabled attribute points into data.
+        let v = unsafe { read(&l, data.as_ptr().cast()) };
+        assert_eq!(v.tmuvtx[1].sow, v.tmuvtx[0].sow);
+        assert_eq!(v.tmuvtx[1].oow, 0.375);
+    }
+
+    #[test]
+    fn resolution_template_filters_every_field() {
+        let t = GrResolution { resolution: -1, refresh: -1, num_color_buffers: 3, num_aux_buffers: -1 };
+        // SAFETY: template is valid and null output requests size only.
+        assert_eq!(unsafe { grQueryResolutions(&t, std::ptr::null_mut()) }, 0);
+    }
+
     #[test]
     fn every_listed_export_is_defined() {
         let source = [include_str!("lib.rs"), include_str!("../../glide-abi/src/lib.rs")].concat();
