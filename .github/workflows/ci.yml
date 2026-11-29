@@ -108,6 +108,9 @@ jobs:
         run: cargo build --locked --workspace --target ${{ matrix.target }}
       # Tests that need a GPU skip when the runner exposes no adapter.
       - name: Test
+        env:
+          # Keep hosted GPU device lifetimes separate during native tests.
+          RUST_TEST_THREADS: '1'
         # Cross-compiled targets cannot run on their build runner.
         if: matrix.target != 'i686-pc-windows-msvc' && matrix.target != 'aarch64-apple-darwin'
         run: cargo test --locked --workspace --exclude rustyglide-scenes --target ${{ matrix.target }}
