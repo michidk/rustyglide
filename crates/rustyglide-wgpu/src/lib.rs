@@ -792,11 +792,11 @@ impl Renderer {
         }
         let (tw, th) = (self.size.0 * self.scale, self.size.1 * self.scale);
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let accurate = |op: &Op| {
+        let flags = |op: &Op| {
             let at = op.state_offset as usize + 16;
-            u32::from_ne_bytes(states[at..at + 4].try_into().expect("state flags")) & (128 | flag::CONSTANT_DEPTH_TEST)
-                != 0
+            u32::from_ne_bytes(states[at..at + 4].try_into().expect("state flags"))
         };
+        let accurate = |op: &Op| flags(op) & (128 | flag::CONSTANT_DEPTH_TEST) != 0;
         let feedback_size = if ops.iter().any(accurate) { (tw, th) } else { (1, 1) };
         let destination = target_texture(&self.device, "blend destination", feedback_size, COLOR_FORMAT);
         let destination_view = destination.create_view(&Default::default());
@@ -827,19 +827,40 @@ impl Renderer {
             if accurate(op) {
                 i += 1;
                 let Some((x, y, w, h)) = scissor(op) else { continue };
+                let at = op.state_offset as usize + std::mem::offset_of!(ShaderState, screen);
+                let screen = (
+                    f32::from_ne_bytes(states[at..at + 4].try_into().expect("screen width")),
+                    f32::from_ne_bytes(states[at + 4..at + 8].try_into().expect("screen height")),
+                );
                 // A triangle may overlap earlier triangles in this batch.
-                // Each snapshot therefore follows the preceding triangle.
+                // Snapshot only the pixels its fragments can read. Depth
+                // copies remain whole-subresource for portable GPU validation.
                 for start in (op.vertices.start..op.vertices.end).step_by(3) {
-                    encoder.copy_texture_to_texture(
-                        self.depth.as_image_copy(),
-                        destination_depth.as_image_copy(),
-                        wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
-                    );
-                    encoder.copy_texture_to_texture(
-                        self.color[op.target].as_image_copy(),
-                        destination.as_image_copy(),
-                        wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
-                    );
+                    let end = (start + 3).min(op.vertices.end);
+                    let Some((x, y, w, h)) =
+                        feedback_rect(&vertices[start as usize..end as usize], screen, (tw, th), (x, y, w, h))
+                    else {
+                        continue;
+                    };
+                    if flags(op) & (flag::AUX_ALPHA | flag::CONSTANT_DEPTH_TEST) != 0 {
+                        encoder.copy_texture_to_texture(
+                            self.depth.as_image_copy(),
+                            destination_depth.as_image_copy(),
+                            wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                        );
+                    }
+                    if flags(op) & 128 != 0 {
+                        let mut source = self.color[op.target].as_image_copy();
+                        let mut dest = destination.as_image_copy();
+                        let origin = wgpu::Origin3d { x, y, z: 0 };
+                        source.origin = origin;
+                        dest.origin = origin;
+                        encoder.copy_texture_to_texture(
+                            source,
+                            dest,
+                            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        );
+                    }
                     let mut pass = target_pass(
                         &mut encoder,
                         "hardware pixels",
@@ -1288,6 +1309,38 @@ fn zeroed_state(size: (u32, u32)) -> ShaderState {
 /// A pipeline without blending or depth test.
 fn plain_key(depth_write: bool, write_rgb: bool, write_alpha: bool) -> PipelineKey {
     PipelineKey { blend: None, depth_compare: None, depth_write, write_rgb, write_alpha }
+}
+
+// Match the vertex shader's viewport transform, with a one-pixel guard
+// around rounded bounds. Nonfinite input retains the conservative scissor.
+fn feedback_rect(
+    vertices: &[DrawVertex],
+    screen: (f32, f32),
+    target: (u32, u32),
+    clip: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    if !screen.0.is_finite()
+        || !screen.1.is_finite()
+        || screen.0 <= 0.0
+        || screen.1 <= 0.0
+        || vertices.iter().any(|v| !v.pos[0].is_finite() || !v.pos[1].is_finite())
+    {
+        return Some(clip);
+    }
+    let axis = |index: usize, extent: u32, size: f32, start: u32, length: u32| {
+        let scale = extent as f32 / size;
+        if !scale.is_finite() {
+            return (start, length);
+        }
+        let low = vertices.iter().map(|v| v.pos[index]).fold(f32::INFINITY, f32::min);
+        let high = vertices.iter().map(|v| v.pos[index]).fold(f32::NEG_INFINITY, f32::max);
+        let left = ((low * scale).floor() - 1.0).max(start as f32).min(extent as f32) as u32;
+        let right = ((high * scale).ceil() + 1.0).max(0.0).min((start + length) as f32) as u32;
+        (left, right.saturating_sub(left))
+    };
+    let (x, w) = axis(0, target.0, screen.0, clip.0, clip.2);
+    let (y, h) = axis(1, target.1, screen.1, clip.1, clip.3);
+    (w != 0 && h != 0).then_some((x, y, w, h))
 }
 
 /// The draws of one `execute` call: packed states, vertices and ops.

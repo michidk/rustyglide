@@ -110,19 +110,6 @@ fn blend_factor(code: u32, src: vec4<f32>, dst: vec4<f32>, source: bool) -> vec4
 
 fn pixel_color(color: vec4<f32>, position: vec4<f32>) -> vec4<f32> {
     if (st.flags.x & 128u) == 0u { return color; }
-    let src = round(clamp(color, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0);
-    var dst = round(textureLoad(destination, vec2<i32>(position.xy), 0) * 255.0);
-    if (st.flags.x & 32768u) != 0u {
-        let word = u32(round(textureLoad(auxiliary, vec2<i32>(position.xy), 0) * 65535.0));
-        dst.a = f32(word & 255u);
-    }
-    let sn = src / 255.0;
-    let dn = dst / 255.0;
-    let sf = blend_factor(st.blend.x, sn, dn, true);
-    let df = blend_factor(st.blend.y, sn, dn, false);
-    let sa = blend_factor(st.blend.z, sn, dn, true).a;
-    let da = blend_factor(st.blend.w, sn, dn, false).a;
-    var c = clamp(floor(vec4<f32>(src.rgb * sf.rgb + dst.rgb * df.rgb, src.a * sa + dst.a * da)), vec4<f32>(0.0), vec4<f32>(255.0));
     let scale = f32(textureDimensions(destination).x) / st.screen.x;
     var pixel = vec2<u32>(position.xy / scale);
     if (st.flags.x & 1024u) != 0u && (st.raster.w & 0x80000000u) != 0u {
@@ -136,6 +123,27 @@ fn pixel_color(color: vec4<f32>, position: vec4<f32>) -> vec4<f32> {
     var d = 0.0;
     if mode == 1u { d = f32(matrix2[(y & 1u) * 2u + (x & 1u)]); }
     if mode == 2u { d = f32(matrix4[y * 4u + x]); }
+    let src = round(clamp(color, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0);
+    var dst = round(textureLoad(destination, vec2<i32>(position.xy), 0) * 255.0);
+    if (st.flags.x & 32768u) != 0u {
+        let word = u32(round(textureLoad(auxiliary, vec2<i32>(position.xy), 0) * 65535.0));
+        dst.a = f32(word & 255u);
+    }
+    if (st.flags.x & 262144u) != 0u && mode != 0u {
+        // Reconstruct the quantization cell at this Bayer threshold. The
+        // stored component has 5/6/5 bits; its threshold interval is 16
+        // units wide before division by the channel's correction factor.
+        let q = floor(dst.rgb / vec3<f32>(8.0, 4.0, 8.0));
+        dst = vec4<f32>(floor((q * 16.0 + vec3<f32>(15.0 - d))
+            / vec3<f32>(2.0, 4.0, 2.0)), dst.a);
+    }
+    let sn = src / 255.0;
+    let dn = dst / 255.0;
+    let sf = blend_factor(st.blend.x, sn, dn, true);
+    let df = blend_factor(st.blend.y, sn, dn, false);
+    let sa = blend_factor(st.blend.z, sn, dn, true).a;
+    let da = blend_factor(st.blend.w, sn, dn, false).a;
+    var c = clamp(floor(vec4<f32>(src.rgb * sf.rgb + dst.rgb * df.rgb, src.a * sa + dst.a * da)), vec4<f32>(0.0), vec4<f32>(255.0));
     var reduced = floor(c.rgb / vec3<f32>(8.0, 4.0, 8.0));
     if mode != 0u {
         // The DAC's component correction is applied before the Bayer threshold.

@@ -77,6 +77,9 @@ pub mod flag {
     /// With CONSTANT_DEPTH_TEST, compare interpolated depth instead of bias.w.
     /// Auxiliary alpha writes can then store alpha after the depth comparison.
     pub const INTERPOLATED_DEPTH_TEST: u32 = 1 << 17;
+    /// Reconstruct RGB565 destination components using the ordered threshold
+    /// before integer blending. Requires the integer pixel pipeline (bit 7).
+    pub const DESTINATION_DITHER: u32 = 1 << 18;
 }
 
 /// Per-TMU bits in `ShaderState::texture_raster[0..2]`.

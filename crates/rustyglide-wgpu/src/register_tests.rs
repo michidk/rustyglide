@@ -302,3 +302,66 @@ fn split_mip_wrapping_keeps_rectangular_dimensions_at_least_one() {
     r.execute(vec![draw(s, [0.0, 4.0, 1.0], 256.0, [[0.0; 3]; 2])]);
     assert_eq!(pixel(&r), [0, 0, 255, 255]);
 }
+
+#[test]
+fn destination_reconstruction_preserves_dithered_rgb565_when_blending() {
+    let gpu = Gpu::headless().unwrap();
+    for scale in [1, 2] {
+        for mode in [1, 2] {
+            let mut r = Renderer::new(&gpu, None, (8, 8), scale).unwrap();
+            let key = plain_key(false, true, true);
+            let mut initial = state();
+            initial.flags[0] = 0;
+            let mut blend = initial;
+            blend.flags[0] = 128 | (mode << 8) | flag::DESTINATION_DITHER;
+            blend.blend = [0, 4, 0, 4];
+            let mut without = blend;
+            without.flags[0] &= !flag::DESTINATION_DITHER;
+            r.try_execute(vec![
+                colored(initial, [132.0, 130.0, 132.0, 255.0], 0.0, key),
+                colored(without, [0.0; 4], 0.0, key),
+            ])
+            .unwrap();
+            let (_, pixels) = r.try_read_scaled_color(Buffer::Back).unwrap();
+            assert!(pixels.chunks_exact(4).any(|p| p != [132, 130, 132, 255]));
+            r.try_execute(vec![
+                colored(initial, [132.0, 130.0, 132.0, 255.0], 0.0, key),
+                colored(blend, [0.0; 4], 0.0, key),
+            ])
+            .unwrap();
+            let (_, pixels) = r.try_read_scaled_color(Buffer::Back).unwrap();
+            assert!(
+                pixels.chunks_exact(4).all(|p| p == [132, 130, 132, 255]),
+                "destination RGB565 changed at scale {scale}, dither mode {mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn feedback_preserves_order_for_small_scissored_overlapping_triangles() {
+    let gpu = Gpu::headless().unwrap();
+    for scale in [1, 2] {
+        let mut r = Renderer::new(&gpu, None, (8, 8), scale).unwrap();
+        let key = plain_key(false, true, true);
+        let mut initial = state();
+        initial.flags[0] = 0;
+        let mut blend = initial;
+        blend.flags[0] = 128;
+        blend.blend = [0, 5, 4, 0];
+        let Command::Draw(mut small) = colored(blend, [0.0, 0.0, 0.0, 128.0], 0.0, key) else { unreachable!() };
+        for (v, pos) in small.vertices.iter_mut().zip([[1.0, 1.0], [5.0, 1.0], [1.0, 5.0]]) {
+            v.pos = pos;
+        }
+        small.scissor = Rect { x: 2, y: 2, width: 1, height: 1 };
+        r.try_execute(vec![
+            colored(initial, [132.0, 130.0, 132.0, 255.0], 0.0, key),
+            Command::Draw(small.clone()),
+            Command::Draw(small),
+        ])
+        .unwrap();
+        let pixels = r.read_color(Buffer::Back);
+        assert_eq!(&pixels[(2 * 8 + 2) * 4..(2 * 8 + 2) * 4 + 3], &[33, 32, 33]);
+        assert_eq!(&pixels[..3], &[132, 130, 132]);
+    }
+}
