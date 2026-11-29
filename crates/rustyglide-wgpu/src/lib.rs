@@ -29,6 +29,8 @@ pub enum Error {
     Adapter(String),
     Device(String),
     Surface(String),
+    Command(String),
+    Readback(String),
 }
 
 impl fmt::Display for Error {
@@ -37,6 +39,8 @@ impl fmt::Display for Error {
             Self::Adapter(e) => write!(f, "no suitable GPU adapter: {e}"),
             Self::Device(e) => write!(f, "GPU device creation failed: {e}"),
             Self::Surface(e) => write!(f, "window surface failed: {e}"),
+            Self::Command(e) => write!(f, "invalid renderer command: {e}"),
+            Self::Readback(e) => write!(f, "GPU readback failed: {e}"),
         }
     }
 }
@@ -92,8 +96,10 @@ pub struct Renderer {
     queue: wgpu::Queue,
     size: (u32, u32),
     scale: u32,
-    color: [wgpu::Texture; 2],
-    color_views: [wgpu::TextureView; 2],
+    color: Vec<wgpu::Texture>,
+    color_views: Vec<wgpu::TextureView>,
+    generations: Vec<u64>,
+    draw_target: Option<usize>,
     front: usize,
     depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
@@ -114,6 +120,7 @@ pub struct Renderer {
     presenter: Option<Presenter>,
     /// The front buffer was drawn to since it was last presented.
     front_dirty: bool,
+    readback: std::sync::Mutex<Option<wgpu::Buffer>>,
     /// Present at whole multiples of the frame size with nearest filtering.
     pub integer_scale: bool,
 }
@@ -305,15 +312,36 @@ impl Renderer {
         size: (u32, u32),
         scale: u32,
     ) -> Result<Self, Error> {
+        Self::with_color_buffers(gpu, surface, size, scale, 2)
+    }
+
+    /// Independent physical color targets sharing one auxiliary depth buffer.
+    pub fn with_color_buffers(
+        gpu: &Gpu,
+        surface: Option<wgpu::Surface<'static>>,
+        size: (u32, u32),
+        scale: u32,
+        buffers: u32,
+    ) -> Result<Self, Error> {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
         let scale = scale.max(1);
-        let scaled = (size.0 * scale, size.1 * scale);
-        let color = [
-            target_texture(&device, "front", scaled, COLOR_FORMAT),
-            target_texture(&device, "back", scaled, COLOR_FORMAT),
-        ];
-        let color_views = [color[0].create_view(&Default::default()), color[1].create_view(&Default::default())];
+        let scaled = size
+            .0
+            .checked_mul(scale)
+            .zip(size.1.checked_mul(scale))
+            .filter(|&(w, h)| {
+                w > 0
+                    && h > 0
+                    && w <= device.limits().max_texture_dimension_2d
+                    && h <= device.limits().max_texture_dimension_2d
+            })
+            .ok_or_else(|| Error::Command("invalid target dimensions".into()))?;
+        if !(1..=8).contains(&buffers) {
+            return Err(Error::Command("color buffer count must be between one and eight".into()));
+        }
+        let color: Vec<_> = (0..buffers).map(|_| target_texture(&device, "color", scaled, COLOR_FORMAT)).collect();
+        let color_views = color.iter().map(|t| t.create_view(&Default::default())).collect();
         let depth = target_texture(&device, "depth", scaled, DEPTH_FORMAT);
         let depth_view = depth.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -339,7 +367,19 @@ impl Renderer {
         });
         let destination_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("destination"),
-            entries: &[texture_entry(0)],
+            entries: &[
+                texture_entry(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glide"),
@@ -375,6 +415,8 @@ impl Renderer {
             scale,
             color,
             color_views,
+            generations: vec![0; buffers as usize],
+            draw_target: None,
             front: 0,
             depth,
             depth_view,
@@ -393,6 +435,7 @@ impl Renderer {
             point_sampler,
             presenter,
             front_dirty: false,
+            readback: std::sync::Mutex::new(None),
             integer_scale: false,
         };
         renderer.clear_targets();
@@ -456,7 +499,8 @@ impl Renderer {
     fn pipeline(&mut self, kind: Kind, key: PipelineKey) -> &wgpu::RenderPipeline {
         self.pipelines.entry((kind, key)).or_insert_with(|| {
             let attributes = wgpu::vertex_attr_array![
-                0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32x4, 4 => Float32x3, 5 => Float32x3
+                0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32x4, 4 => Float32x3, 5 => Float32x3,
+                6 => Float32x2, 7 => Float32x3, 8 => Float32x3, 9 => Float32x3, 10 => Float32x3
             ];
             let blend = key.blend.map(|b| wgpu::BlendState {
                 color: wgpu::BlendComponent {
@@ -611,26 +655,65 @@ impl Renderer {
     }
 
     fn target_index(&self, buffer: Buffer) -> usize {
-        if buffer == Buffer::Front { self.front } else { 1 - self.front }
+        if buffer == Buffer::Front { self.front } else { (self.front + 1) % self.color.len() }
+    }
+
+    fn draw_index(&self, buffer: Buffer) -> usize {
+        self.draw_target.unwrap_or_else(|| self.target_index(buffer))
+    }
+
+    /// Identity and revision of the visible target; unchanged frames need no readback.
+    pub fn frame_revision(&self) -> (usize, u64) {
+        (self.front, self.generations[self.front])
     }
 
     /// Runs `commands`. Returns whether a buffer swap happened.
     pub fn execute(&mut self, commands: Vec<Command>) -> bool {
+        match self.try_execute(commands) {
+            Ok(swapped) => swapped,
+            Err(error) => {
+                log::error!("{error}");
+                false
+            }
+        }
+    }
+
+    /// Validate target selection before executing any commands.
+    pub fn try_execute(&mut self, commands: Vec<Command>) -> Result<bool, Error> {
+        for command in &commands {
+            let index = match command {
+                Command::SelectTarget { index } => *index,
+                Command::SelectFront { index } => Some(*index),
+                _ => None,
+            };
+            if index.is_some_and(|i| i as usize >= self.color.len()) {
+                return Err(Error::Command("color target is outside the configured layout".into()));
+            }
+        }
         let mut frame = Frame::default();
         let mut swapped = false;
         for command in commands {
             match command {
+                Command::SelectTarget { index } => self.draw_target = index.map(|i| i as usize),
+                Command::SelectFront { index } => {
+                    if self.front != index as usize {
+                        self.front_dirty = true;
+                        self.front = index as usize;
+                        swapped = true;
+                    }
+                }
                 Command::CreateTexture { id, levels } => {
                     let Some(&(w, h, _)) = levels.first() else { continue };
                     let texture = self.upload("glide texture", w, h, &levels);
                     self.textures.insert(id, texture.create_view(&Default::default()));
+                    self.bind_groups.retain(|k, _| !k.iter().flatten().any(|b| b.texture == id));
                 }
                 Command::DestroyTexture(id) => {
                     self.textures.remove(&id);
                     self.bind_groups.retain(|k, _| !k.iter().flatten().any(|b| b.texture == id));
                 }
                 Command::Draw(DrawBatch { buffer, pipeline, state, textures, scissor, vertices }) => {
-                    let (target, bind_group) = (self.target_index(buffer), self.texture_group(textures));
+                    let (target, bind_group) = (self.draw_index(buffer), self.texture_group(textures));
                     frame.push(target, Kind::Draw, pipeline, &state, bind_group, scissor, &vertices);
                 }
                 Command::Clear { buffer, rect, color, depth, write_rgb, write_alpha, write_depth, pixel_mode } => {
@@ -640,7 +723,7 @@ impl Renderer {
                     state.blend = [4, 0, 4, 0];
                     state.bias[3] = depth;
                     let key = plain_key(write_depth, write_rgb, write_alpha);
-                    let (target, bind_group) = (self.target_index(buffer), self.texture_group([None, None]));
+                    let (target, bind_group) = (self.draw_index(buffer), self.texture_group([None, None]));
                     frame.push(target, Kind::Clear, key, &state, bind_group, rect, &quad(rect, None));
                 }
                 Command::LfbWrite { buffer, rect, rgba, mask, depth, pipeline, scissor } => {
@@ -669,10 +752,11 @@ impl Renderer {
                         &self.point_sampler,
                     );
                     let quad = quad(rect, Some((rect.width as f32, rect.height as f32)));
-                    frame.push(self.target_index(buffer), Kind::Lfb, key, &state, bind_group, scissor, &quad);
+                    frame.push(self.draw_index(buffer), Kind::Lfb, key, &state, bind_group, scissor, &quad);
                 }
                 Command::Swap { .. } => {
-                    self.front = 1 - self.front;
+                    self.front = (self.front + 1) % self.color.len();
+                    self.front_dirty = true;
                     swapped = true;
                 }
             }
@@ -681,7 +765,10 @@ impl Renderer {
             self.front_dirty = true;
         }
         self.encode(&frame.ops, &frame.states, &frame.vertices);
-        swapped
+        for op in &frame.ops {
+            self.generations[op.target] = self.generations[op.target].wrapping_add(1);
+        }
+        Ok(swapped)
     }
 
     fn encode(&mut self, ops: &[Op], states: &[u8], vertices: &[DrawVertex]) {
@@ -707,18 +794,24 @@ impl Renderer {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let accurate = |op: &Op| {
             let at = op.state_offset as usize + 16;
-            u32::from_ne_bytes(states[at..at + 4].try_into().expect("state flags")) & 128 != 0
+            u32::from_ne_bytes(states[at..at + 4].try_into().expect("state flags")) & (128 | flag::CONSTANT_DEPTH_TEST)
+                != 0
         };
         let feedback_size = if ops.iter().any(accurate) { (tw, th) } else { (1, 1) };
         let destination = target_texture(&self.device, "blend destination", feedback_size, COLOR_FORMAT);
         let destination_view = destination.create_view(&Default::default());
+        let destination_depth = target_texture(&self.device, "auxiliary snapshot", feedback_size, DEPTH_FORMAT);
+        let destination_depth_view = destination_depth.create_view(&Default::default());
         let destination_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blend destination"),
             layout: &self.destination_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&destination_view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&destination_view) },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_depth_view),
+                },
+            ],
         });
         let scissor = |op: &Op| {
             let scale = self.scale;
@@ -737,6 +830,11 @@ impl Renderer {
                 // A triangle may overlap earlier triangles in this batch.
                 // Each snapshot therefore follows the preceding triangle.
                 for start in (op.vertices.start..op.vertices.end).step_by(3) {
+                    encoder.copy_texture_to_texture(
+                        self.depth.as_image_copy(),
+                        destination_depth.as_image_copy(),
+                        wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                    );
                     encoder.copy_texture_to_texture(
                         self.color[op.target].as_image_copy(),
                         destination.as_image_copy(),
@@ -778,51 +876,89 @@ impl Renderer {
     }
 
     fn read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect) -> Vec<u8> {
+        self.try_read_texture(texture, aspect).unwrap_or_else(|error| {
+            log::error!("{error}");
+            vec![0; texture.width() as usize * texture.height() as usize * 4]
+        })
+    }
+
+    fn try_read_texture(&self, texture: &wgpu::Texture, aspect: wgpu::TextureAspect) -> Result<Vec<u8>, Error> {
         let (w, h) = (texture.width(), texture.height());
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: (row * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let bytes = u64::from(row) * u64::from(h);
+        let mut cache = self.readback.lock().map_err(|e| Error::Readback(e.to_string()))?;
+        if cache.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
+            *cache = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = cache.as_ref().expect("readback allocation");
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect },
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        self.queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |_| done.store(true, std::sync::atomic::Ordering::Release));
-        if WAITER.get().is_some() {
-            // The browser maps the buffer only while it has control.
+        let submission = self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..bytes);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result);
+        });
+        let mapped = if WAITER.get().is_some() {
             block_on(std::future::poll_fn(|context| {
-                if mapped.load(std::sync::atomic::Ordering::Acquire) {
-                    return std::task::Poll::Ready(());
+                if let Err(error) = self.device.poll(wgpu::PollType::Poll) {
+                    return std::task::Poll::Ready(Err(Error::Readback(error.to_string())));
                 }
-                let _ = self.device.poll(wgpu::PollType::Poll);
-                context.waker().wake_by_ref();
-                std::task::Poll::Pending
-            }));
-        } else if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
-            log::error!("rustyglide: read-back failed: {e}");
-            return vec![0; (w * h * 4) as usize];
+                match receive.try_recv() {
+                    Ok(result) => std::task::Poll::Ready(result.map_err(|e| Error::Readback(e.to_string()))),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        std::task::Poll::Ready(Err(Error::Readback("mapping callback disconnected".into())))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        context.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                }
+            }))
+        } else {
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(std::time::Duration::from_secs(30)),
+                })
+                .map_err(|e| Error::Readback(e.to_string()))
+                .and_then(|_| {
+                    receive
+                        .try_recv()
+                        .map_err(|e| Error::Readback(e.to_string()))?
+                        .map_err(|e| Error::Readback(e.to_string()))
+                })
+        };
+        if let Err(error) = mapped {
+            buffer.unmap();
+            return Err(error);
         }
-        let Ok(data) = slice.get_mapped_range() else {
-            log::error!("rustyglide: read-back buffer did not map");
-            return vec![0; (w * h * 4) as usize];
+        let data = match slice.get_mapped_range() {
+            Ok(data) => data,
+            Err(error) => {
+                buffer.unmap();
+                return Err(Error::Readback(error.to_string()));
+            }
         };
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             out.extend_from_slice(&data[(y * row) as usize..(y * row + w * 4) as usize]);
         }
-        out
+        drop(data);
+        buffer.unmap();
+        Ok(out)
     }
 
     /// Samples a scaled target down to the Glide resolution, 4 bytes per pixel.
@@ -847,6 +983,33 @@ impl Renderer {
     pub fn read_color(&self, buffer: Buffer) -> Vec<u8> {
         let texture = &self.color[self.target_index(buffer)];
         self.downscale(self.read_texture(texture, wgpu::TextureAspect::All))
+    }
+
+    /// Read a color buffer with mapping and device errors preserved.
+    pub fn try_read_color(&self, buffer: Buffer) -> Result<Vec<u8>, Error> {
+        let raw = self.try_read_texture(&self.color[self.target_index(buffer)], wgpu::TextureAspect::All)?;
+        Ok(self.downscale(raw))
+    }
+
+    /// Presentation pixels at the configured internal resolution.
+    pub fn try_read_scaled_color(&self, buffer: Buffer) -> Result<((u32, u32), Vec<u8>), Error> {
+        let texture = &self.color[self.target_index(buffer)];
+        Ok(((texture.width(), texture.height()), self.try_read_texture(texture, wgpu::TextureAspect::All)?))
+    }
+
+    /// Revision of a physical color target, independent of the front buffer.
+    pub fn target_revision(&self, index: u32) -> Result<u64, Error> {
+        self.generations
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| Error::Command(format!("unknown color target {index}")))
+    }
+
+    /// Presentation pixels from a physical color target.
+    pub fn try_read_scaled_target(&self, index: u32) -> Result<((u32, u32), Vec<u8>), Error> {
+        let texture =
+            self.color.get(index as usize).ok_or_else(|| Error::Command(format!("unknown color target {index}")))?;
+        Ok(((texture.width(), texture.height()), self.try_read_texture(texture, wgpu::TextureAspect::All)?))
     }
 
     /// Depth values (0..=1) at the Glide resolution, rows top first.
@@ -1358,3 +1521,6 @@ mod fog_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod register_tests;

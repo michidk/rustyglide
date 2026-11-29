@@ -29,7 +29,7 @@ pub struct ShaderState {
     pub detail0: [f32; 4],
     /// Detail bias, scale and max of TMU1; unused.
     pub detail1: [f32; 4],
-    /// Glide screen width and height; zw unused.
+    /// Glide screen width, height and internal scale; w unused.
     pub screen: [f32; 4],
     /// The 64-entry fog table, four entries per word.
     pub fog_table: [u32; 16],
@@ -41,6 +41,14 @@ pub struct ShaderState {
     pub mipmap: [u32; 4],
     /// RGB and alpha source/destination factors, for hardware pixel blending.
     pub blend: [u32; 4],
+    /// Explicit texture flags and available absolute mip-level masks, per TMU.
+    pub texture_raster: [u32; 4],
+    /// Absolute minimum LOD, maximum LOD, bias and first stored level (8.8).
+    pub texture_lod: [[f32; 4]; 2],
+    /// Independent other-color source for explicit raster clients.
+    pub other_constant: [f32; 4],
+    /// Chroma upper bound, range controls, stipple pattern and Y origin.
+    pub raster: [u32; 4],
 }
 
 /// Bits of `ShaderState::flags[0]`.
@@ -55,6 +63,34 @@ pub mod flag {
     pub const LFB_PIPELINE: u32 = 1 << 5;
     /// LFB write carries its own depth.
     pub const LFB_DEPTH: u32 = 1 << 6;
+    /// Sample textures from explicit affine LOD and screen-space gradients.
+    pub const EXPLICIT_TEXTURE: u32 = 1 << 10;
+    pub const PATTERN_STIPPLE: u32 = 1 << 11;
+    pub const ALPHA_MASK: u32 = 1 << 12;
+    pub const CHROMA_RANGE: u32 = 1 << 13;
+    pub const CLAMP_ITERANTS: u32 = 1 << 14;
+    /// Auxiliary storage contains 8-bit alpha in a 16-bit word.
+    pub const AUX_ALPHA: u32 = 1 << 15;
+    /// Compare bias.w against auxiliary storage, writing interpolated depth.
+    /// Comparison function occupies bits 20..22.
+    pub const CONSTANT_DEPTH_TEST: u32 = 1 << 16;
+    /// With CONSTANT_DEPTH_TEST, compare interpolated depth instead of bias.w.
+    /// Auxiliary alpha writes can then store alpha after the depth comparison.
+    pub const INTERPOLATED_DEPTH_TEST: u32 = 1 << 17;
+}
+
+/// Per-TMU bits in `ShaderState::texture_raster[0..2]`.
+pub mod texture_raster {
+    pub const PERSPECTIVE: u32 = 1;
+    pub const CLAMP_NEGATIVE_W: u32 = 1 << 1;
+    pub const DITHER_LOD: u32 = 1 << 2;
+    pub const REVERSE_ODD: u32 = 1 << 3;
+    pub const BILINEAR_MIN: u32 = 1 << 4;
+    pub const BILINEAR_MAG: u32 = 1 << 5;
+    pub const CLAMP_S: u32 = 1 << 6;
+    pub const CLAMP_T: u32 = 1 << 7;
+    /// Bilinear fraction mask occupies bits 8..15.
+    pub const FRACTION_SHIFT: u32 = 8;
 }
 
 /// Source and destination blend factors for color and alpha, Glide values.
@@ -118,6 +154,15 @@ pub struct DrawBatch {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub enum Command {
+    /// Select a physical color target for following drawing operations.
+    /// `None` restores Glide's logical front/back buffer selection.
+    SelectTarget {
+        index: Option<u32>,
+    },
+    /// Select the physical color target displayed by the renderer.
+    SelectFront {
+        index: u32,
+    },
     Draw(DrawBatch),
     /// Clears `rect` of `buffer`; each part only when its write flag is set.
     Clear {

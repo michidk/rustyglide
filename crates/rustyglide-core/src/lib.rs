@@ -733,6 +733,7 @@ impl Context {
             color: [v.r, v.g, v.b, v.a],
             tex0: [t0.sow, t0.tow, oow0],
             tex1: [t1.sow, t1.tow, oow1],
+            ..Default::default()
         }
     }
 
@@ -916,6 +917,10 @@ impl Context {
             screen: [self.width as f32, self.height as f32, 0.0, 0.0],
             fog_table,
             fog_delta: [0; 32],
+            texture_raster: [0; 4],
+            texture_lod: [[0.0; 4]; 2],
+            other_constant: self.unpack_f(self.constant),
+            raster: [0; 4],
             blend: [
                 self.blend.rgb_src as u32,
                 self.blend.rgb_dst as u32,
