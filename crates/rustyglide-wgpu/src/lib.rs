@@ -11,6 +11,9 @@ use rustyglide_core::{
 };
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::OnceLock;
 
 pub use wgpu;
 
@@ -140,12 +143,36 @@ pub fn configure(descriptor: &mut wgpu::InstanceDescriptor) {
     }
 }
 
+/// Runs a wgpu future to completion. See [`set_waiter`].
+pub type Waiter = fn(Pin<&mut dyn Future<Output = ()>>);
+static WAITER: OnceLock<Waiter> = OnceLock::new();
+
+/// Replaces how rustyglide waits for wgpu (opening a device, frame buffer
+/// reads), which is `pollster` by default. A browser cannot block its thread,
+/// so a web host installs a waiter that hands control back to the browser
+/// between polls. Only the first call takes effect.
+pub fn set_waiter(waiter: Waiter) {
+    let _ = WAITER.set(waiter);
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let Some(waiter) = WAITER.get() else {
+        return pollster::block_on(future);
+    };
+    let mut result = None;
+    {
+        let mut task = std::pin::pin!(async { result = Some(future.await) });
+        waiter(task.as_mut());
+    }
+    result.expect("the waiter returned before the future completed")
+}
+
 impl Gpu {
     /// Picks an adapter (compatible with `surface` when given) and opens a device.
     /// When the preferred adapter cannot open a device (broken drivers, a
     /// translation layer like Wine's Direct3D 12), the next compatible one is tried.
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, Error> {
-        let preferred = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let preferred = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: surface,
@@ -153,7 +180,7 @@ impl Gpu {
         }))
         .ok();
         let mut candidates: Vec<wgpu::Adapter> = preferred.into_iter().collect();
-        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        for adapter in block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
             let info = adapter.get_info();
             let supported = surface.is_none_or(|s| adapter.is_surface_supported(s));
             if supported && !candidates.iter().any(|c| c.get_info() == info) {
@@ -172,7 +199,7 @@ impl Gpu {
                 required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
             });
-            match pollster::block_on(request) {
+            match block_on(request) {
                 Ok((device, queue)) => {
                     log::info!("rustyglide: {} via {:?}", info.name, info.backend);
                     return Ok(Self { instance, adapter, device, queue });
@@ -820,8 +847,20 @@ impl Renderer {
         );
         self.queue.submit([encoder.finish()]);
         let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+        let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |_| done.store(true, std::sync::atomic::Ordering::Release));
+        if WAITER.get().is_some() {
+            // The browser maps the buffer only while it has control.
+            block_on(std::future::poll_fn(|context| {
+                if mapped.load(std::sync::atomic::Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                context.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }));
+        } else if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
             log::error!("rustyglide: read-back failed: {e}");
             return vec![0; (w * h * 4) as usize];
         }
