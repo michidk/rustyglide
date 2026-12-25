@@ -4,7 +4,7 @@
 use crate::Command;
 use std::io::{self, Read, Write};
 
-const MAGIC: &[u8; 8] = b"RGCAP002";
+const MAGIC: &[u8; 8] = b"RGCAP003";
 const MAX_CHUNK: u64 = 64 << 20;
 
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -46,6 +46,10 @@ pub struct DrawVertex {
     pub color: [f32; 4],
     pub tex0: [f32; 3],
     pub tex1: [f32; 3],
+    /// Absolute affine LOD in 8.8 units, for explicit texture rasterization.
+    pub lod: [f32; 2],
+    /// Per-TMU screen-space derivatives of S, T and W, X then Y.
+    pub grad: [[[f32; 3]; 2]; 2],
 }
 
 /// Removes the snapping bias games add to coordinates (`x + 3<<18` puts the
