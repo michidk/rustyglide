@@ -2,5 +2,13 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>michidk/workflows//templates/presets/renovate"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep the renderer on the supported wgpu 31 API",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["wgpu"],
+      "allowedVersions": ">=31.0.0 <32.0.0"
+    }
   ]
 }
