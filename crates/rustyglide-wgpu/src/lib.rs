@@ -1078,7 +1078,8 @@ impl Renderer {
             _ => return,
         };
         let view = frame.texture.create_view(&Default::default());
-        let params = [0.0, if p.encodes_srgb { 1.0 } else { 0.0 }, 0.0, 0.0];
+        // The shader uniform is four 32-bit floats; inferred f64 values overflow its buffer.
+        let params: [f32; 4] = [0.0, if p.encodes_srgb { 1.0 } else { 0.0 }, 0.0, 0.0];
         self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&params));
         self.queue.write_buffer(&p.gamma_table, 0, bytemuck::cast_slice(ramp));
         let target = (self.size.0 * self.scale, self.size.1 * self.scale);
