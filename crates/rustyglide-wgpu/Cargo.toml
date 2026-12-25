@@ -10,15 +10,9 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[features]
-default = ["wgpu31"]
-wgpu31 = ["dep:wgpu31"]
-wgpu30 = ["dep:wgpu30"]
-
 [dependencies]
 rustyglide-core.workspace = true
-wgpu31 = { workspace = true, optional = true }
-wgpu30 = { workspace = true, optional = true }
+wgpu.workspace = true
 pollster.workspace = true
 log.workspace = true
 bytemuck.workspace = true
