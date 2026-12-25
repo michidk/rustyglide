@@ -14,9 +14,10 @@ categories = ["rendering::graphics-api", "emulators"]
 
 [workspace.dependencies]
 rustyglide-core = { path = "crates/rustyglide-core", version = "0.6.1" }
-rustyglide-wgpu = { path = "crates/rustyglide-wgpu", version = "0.6.1" }
+rustyglide-wgpu = { path = "crates/rustyglide-wgpu", version = "0.6.1", default-features = false }
 rustyglide = { path = "crates/rustyglide", version = "0.6.1" }
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12", "gles"] }
+wgpu31 = { package = "wgpu", version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
+wgpu30 = { package = "wgpu", version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12", "gles"] }
 raw-window-handle = "0.6"
 pollster = "1.0"
 log = "0.4"

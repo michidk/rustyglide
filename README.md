@@ -108,6 +108,19 @@ Settings come from the environment:
 | `glide3x` | The Glide 3.x C ABI as a drop-in library. |
 | `rustyglide-scenes` | Feature scenes, golden images and the combiner check. |
 
+## Rust GPU integrations
+
+The default `wgpu31` feature exposes wgpu 31 through `rustyglide::wgpu`.
+Hosts that share GPU resources with egui-wgpu 0.38 can select wgpu 30:
+
+```toml
+rustyglide = { version = "0.7", default-features = false, features = ["wgpu30"] }
+```
+
+The `wgpu30` feature takes precedence if Cargo unifies both features. Keep the
+host's overlay and rustyglide on the same wgpu version. Both integrations use
+the same renderer and presentation fix and run through the GPU test suite.
+
 ## Development
 
 `just gates` runs what CI runs: formatting, clippy, `cargo deny`, the core

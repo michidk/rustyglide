@@ -10,6 +10,11 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["wgpu31"]
+wgpu31 = ["rustyglide-wgpu/wgpu31"]
+wgpu30 = ["rustyglide-wgpu/wgpu30"]
+
 [dependencies]
 rustyglide-core.workspace = true
 rustyglide-wgpu.workspace = true

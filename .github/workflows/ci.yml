@@ -63,6 +63,11 @@ jobs:
           RUSTYGLIDE_REQUIRE_GPU: '1'
           WGPU_BACKEND: vulkan
         run: cargo test --workspace --locked
+      - name: GPU tests for wgpu 30 hosts
+        env:
+          RUSTYGLIDE_REQUIRE_GPU: '1'
+          WGPU_BACKEND: vulkan
+        run: cargo test --workspace --features rustyglide/wgpu30 --locked
       - name: Upload scene differences
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

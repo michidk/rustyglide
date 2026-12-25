@@ -15,7 +15,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
-pub use wgpu;
+#[cfg(feature = "wgpu30")]
+pub use wgpu30 as wgpu;
+#[cfg(not(feature = "wgpu30"))]
+pub use wgpu31 as wgpu;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -245,6 +248,8 @@ fn target_texture(device: &wgpu::Device, label: &str, size: (u32, u32), format: 
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        #[cfg(not(feature = "wgpu30"))]
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
     })
 }
 
@@ -398,6 +403,8 @@ impl Renderer {
             format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            #[cfg(not(feature = "wgpu30"))]
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         queue.write_texture(
             dummy.as_image_copy(),
@@ -637,6 +644,8 @@ impl Renderer {
             format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            #[cfg(not(feature = "wgpu30"))]
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         for (level, (w, h, data)) in levels.iter().enumerate() {
             self.queue.write_texture(
@@ -927,6 +936,8 @@ impl Renderer {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         let submission = self.queue.submit([encoder.finish()]);
+        #[cfg(feature = "wgpu30")]
+        let submission = Some(submission);
         let slice = buffer.slice(..bytes);
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -951,7 +962,7 @@ impl Renderer {
         } else {
             self.device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
+                    submission_index: submission,
                     timeout: Some(std::time::Duration::from_secs(30)),
                 })
                 .map_err(|e| Error::Readback(e.to_string()))
@@ -1240,7 +1251,16 @@ impl Presenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Ok(Self { surface, config, pipeline, layout, sampler, params, gamma_table, encodes_srgb: format.is_srgb() })
+        Ok(Self {
+            surface,
+            config,
+            pipeline,
+            layout,
+            sampler,
+            params,
+            gamma_table,
+            encodes_srgb: format != format.remove_srgb_suffix(),
+        })
     }
 }
 
@@ -1413,7 +1433,7 @@ mod viewport_tests {
 #[cfg(test)]
 mod surface_format_tests {
     use super::surface_format;
-    use wgpu::TextureFormat::*;
+    use crate::wgpu::TextureFormat::*;
 
     #[test]
     fn prefers_plain_8_bit_over_linear_hdr_formats() {
