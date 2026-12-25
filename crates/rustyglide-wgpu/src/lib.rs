@@ -15,10 +15,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
-#[cfg(feature = "wgpu30")]
-pub use wgpu30 as wgpu;
-#[cfg(not(feature = "wgpu30"))]
-pub use wgpu31 as wgpu;
+pub use wgpu;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -248,7 +245,6 @@ fn target_texture(device: &wgpu::Device, label: &str, size: (u32, u32), format: 
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-        #[cfg(not(feature = "wgpu30"))]
         texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
     })
 }
@@ -403,7 +399,6 @@ impl Renderer {
             format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            #[cfg(not(feature = "wgpu30"))]
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         queue.write_texture(
@@ -644,7 +639,6 @@ impl Renderer {
             format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            #[cfg(not(feature = "wgpu30"))]
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         for (level, (w, h, data)) in levels.iter().enumerate() {
@@ -936,8 +930,6 @@ impl Renderer {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         let submission = self.queue.submit([encoder.finish()]);
-        #[cfg(feature = "wgpu30")]
-        let submission = Some(submission);
         let slice = buffer.slice(..bytes);
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
